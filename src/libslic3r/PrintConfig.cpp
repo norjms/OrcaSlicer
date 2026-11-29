@@ -12395,7 +12395,8 @@ int DynamicPrintConfig::get_extruder_nozzle_volume_count(int extruder_count, std
     int count = extruder_count;
     auto opt_extruder_nozzle_stats = dynamic_cast<const ConfigOptionStrings*>(this->option("extruder_nozzle_stats"));
     nozzle_volume_types.resize(extruder_count, std::vector<NozzleVolumeType>{});
-    if (opt_extruder_nozzle_stats && (int(opt_extruder_nozzle_stats->values.size()) == extruder_count)) {
+    const bool use_stats = opt_extruder_nozzle_stats && (int(opt_extruder_nozzle_stats->values.size()) == extruder_count);
+    if (use_stats) {
         std::vector<std::map<NozzleVolumeType, int>> extruder_nozzle_counts = get_extruder_nozzle_stats(opt_extruder_nozzle_stats->values);
         count = 0;
         for (int i = 0; i < extruder_count; i++)
@@ -12405,6 +12406,27 @@ int DynamicPrintConfig::get_extruder_nozzle_volume_count(int extruder_count, std
             for (auto& iter : extruder_nozzle_counts[i])
                 nozzle_volume_types[i].push_back(iter.first);
         }
+    }
+
+    // Orca: a Hybrid extruder takes one slot per volume type it holds. Until a printer reports its
+    // nozzles (a fresh preset selection, an offline session, the CLI, the profile validator) there is
+    // no inventory, so fall back to the types its default_nozzle_volume_type slots declare. Leaving
+    // the list empty would size every per-variant option of that extruder to zero values.
+    const auto *opt_nozzle_volume_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(this->option("nozzle_volume_type"));
+    if (opt_nozzle_volume_type == nullptr || opt_nozzle_volume_type->values.empty())
+        return count;
+    for (int i = 0; i < extruder_count; i++) {
+        if (!nozzle_volume_types[i].empty() || NozzleVolumeType(opt_nozzle_volume_type->get_at(i)) != nvtHybrid)
+            continue;
+        std::set<NozzleVolumeType> declared;
+        for (NozzleVolumeType type : get_default_nozzle_volume_slots(*this, i))
+            if (type != nvtHybrid)
+                declared.insert(type);
+        if (declared.empty())
+            declared.insert(nvtStandard);
+        nozzle_volume_types[i].assign(declared.begin(), declared.end());
+        // Without stats this extruder already counted as one slot; with stats its empty entry counted none.
+        count += int(declared.size()) - (use_stats ? 0 : 1);
     }
     return count;
 }
