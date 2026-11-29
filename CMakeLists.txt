@@ -1427,6 +1427,21 @@ set(CPACK_CREATE_DESKTOP_LINKS "orca-slicer")
 set (CPACK_RESOURCE_FILE_LICENSE ${CMAKE_SOURCE_DIR}/LICENSE.txt) # must also include in install command
 set (CPACK_WIX_UPGRADE_GUID "058245e8-20e0-4a95-9ab7-1acfe17ad511")
 
+# H3C fork only, not for upstream: bundle a Studio-tagged Open Bamboo network plug-in. An H3C raises
+# HMS 0500-0500-0001-0031 for app certificates installed without Bambu Studio's c_type/c_capability tag,
+# which upstream Open Bamboo leaves out. Configure with -DORCA_H3C_OPEN_BAMBOO_DIR=<folder holding
+# bambu_networking*.dll>. The files are installed next to orca-slicer.exe, and orca-slicer.nsi copies
+# bambu_networking_02.03.00.dll into the user's plug-in folder, the one Orca loads it from.
+set(ORCA_H3C_OPEN_BAMBOO_DIR "" CACHE PATH "H3C fork: folder with Studio-tagged Open Bamboo plug-in files to bundle")
+if (WIN32 AND ORCA_H3C_OPEN_BAMBOO_DIR)
+    file(GLOB _h3c_ob_files "${ORCA_H3C_OPEN_BAMBOO_DIR}/bambu_networking*.dll")
+    if (NOT _h3c_ob_files)
+        message(FATAL_ERROR "ORCA_H3C_OPEN_BAMBOO_DIR has no bambu_networking*.dll: ${ORCA_H3C_OPEN_BAMBOO_DIR}")
+    endif ()
+    message(STATUS "H3C: bundling Open Bamboo plug-in ${_h3c_ob_files}")
+    install(FILES ${_h3c_ob_files} DESTINATION ".")
+endif ()
+
 # The Windows installer is not a CPack generator: makensis runs
 # packaging/windows/orca-slicer.nsi over a tree staged with "cmake --install",
 # which is what lets it choose a per-user or a machine-wide install. See

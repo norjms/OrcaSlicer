@@ -1155,6 +1155,22 @@ uninstalled_carried:
   WriteUninstaller "$INSTDIR\${UNINST_EXE}"
   IfErrors install_failed
 
+  ; H3C fork only, not for upstream: put the bundled Studio-tagged Open Bamboo
+  ; network plug-in where Orca loads it from. The first file it replaces is kept
+  ; as <name>.bak-before-h3c-installer. Uninstalling leaves that folder alone.
+  !define H3C_PLUGIN "bambu_networking_02.03.00.dll"
+  !if /FileExists "${STAGE}\${H3C_PLUGIN}"
+    SetShellVarContext current
+    CreateDirectory "$APPDATA\OrcaSlicer\plugins"
+    IfFileExists "$APPDATA\OrcaSlicer\plugins\${H3C_PLUGIN}" 0 h3c_plugin_copy
+    IfFileExists "$APPDATA\OrcaSlicer\plugins\${H3C_PLUGIN}.bak-before-h3c-installer" h3c_plugin_copy
+    CopyFiles /SILENT "$APPDATA\OrcaSlicer\plugins\${H3C_PLUGIN}" "$APPDATA\OrcaSlicer\plugins\${H3C_PLUGIN}.bak-before-h3c-installer"
+h3c_plugin_copy:
+    CopyFiles /SILENT "$INSTDIR\${H3C_PLUGIN}" "$APPDATA\OrcaSlicer\plugins"
+    ClearErrors
+    Call ApplyScopeContext
+  !endif
+
   ; SetOutPath made the tree the working directory; leave it, so this process
   ; holds no handle on the folder.
   SetOutPath "$TEMP"
