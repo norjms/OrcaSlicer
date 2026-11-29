@@ -63,6 +63,14 @@ void DevHMS::ParseHMSItems(const json& hms_json)
                     unsigned code = (*it)["code"].get<unsigned>();
                     item.parse_hms_info(attr, code);
                 }
+
+                // H3C fork: the printer raises 0500-0500-0001-0031 ("Studio / Suite is not
+                // compatible with this device") whenever Open Bamboo installs its app cert.
+                // It is about our own plug-in, not a printer fault, so keep it out of the
+                // Assistant list and the red dot. Only this one code is skipped.
+                if (item.get_long_error_code() == "0500050000010031")
+                    continue;
+
                 m_hms_list.push_back(item);
             }
         }
