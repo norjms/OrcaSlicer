@@ -8708,6 +8708,14 @@
 			"sub_path": "filament/Push Plastic PETG @BBL H3C.json"
 		},
 		{
+			"name": "Push Plastic PETG @BBL H2C 0.4 nozzle",
+			"sub_path": "filament/Push Plastic PETG @BBL H2C 0.4 nozzle.json"
+		},
+		{
+			"name": "Push Plastic PETG @BBL H2D",
+			"sub_path": "filament/Push Plastic PETG @BBL H2D.json"
+		},
+		{
 			"name": "PolyLite PETG @BBL A1M 0.2 nozzle",
 			"sub_path": "filament/PolyLite PETG @BBL A1M 0.2 nozzle.json"
 		},
@@ -10638,6 +10646,14 @@
 		{
 			"name": "0.20mm Push Plastic PETG @BBL H3C",
 			"sub_path": "process/0.20mm Push Plastic PETG @BBL H3C.json"
+		},
+		{
+			"name": "0.20mm Push Plastic PETG @BBL H2C",
+			"sub_path": "process/0.20mm Push Plastic PETG @BBL H2C.json"
+		},
+		{
+			"name": "0.20mm Push Plastic PETG @BBL H2D",
+			"sub_path": "process/0.20mm Push Plastic PETG @BBL H2D.json"
 		}
 	]
 }
