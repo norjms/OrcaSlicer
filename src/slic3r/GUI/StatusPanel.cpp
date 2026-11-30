@@ -1287,6 +1287,7 @@ static wxString s_h3c_flow_long_name(NozzleFlowType flow_type)
     case NozzleFlowType::H_FLOW: return _L("High Flow");
     case NozzleFlowType::U_FLOW: return _L("Ultra High Flow");
     case NozzleFlowType::E_FLOW: return "E3D High Flow";
+    case NozzleFlowType::T_FLOW: return "TPU 285";
     default: return wxEmptyString;
     }
 }
