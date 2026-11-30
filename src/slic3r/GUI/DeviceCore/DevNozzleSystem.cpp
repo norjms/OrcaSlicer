@@ -704,10 +704,12 @@ std::optional<DevAmsSlotId> DevNozzleSystem::GetBindAmsSlot(const DevNozzle& noz
     if (!nozzle.GetAddrId().has_value()) { return std::nullopt; }
     const int addr = nozzle.GetAddrId().value();
 
-    // 2. the AMS slot with the same index, when the AMS has one slot per rack position
-    for (const auto& [ams_id, ams] : fila_sys->GetAmsList()) {
-        if (ams && ams->GetSlotCount() == m_nozzle_rack->GetTotalRackNozzleCount()) {
-            if (fila_sys->GetAmsTray(ams_id, std::to_string(addr))) { return DevAmsSlotId{ atoi(ams_id.c_str()), addr }; }
+    // 2. the AMS slot with the same index, when the AMS has one slot per rack position (skip RackA + TPU 285)
+    if (!(m_nozzle_rack->GetRackType() == DevNozzleRack::RackType_A && nozzle.GetNozzleFlowType() == NozzleFlowType::T_FLOW)) {
+        for (const auto& [ams_id, ams] : fila_sys->GetAmsList()) {
+            if (ams && ams->GetSlotCount() == m_nozzle_rack->GetTotalRackNozzleCount()) {
+                if (fila_sys->GetAmsTray(ams_id, std::to_string(addr))) { return DevAmsSlotId{ atoi(ams_id.c_str()), addr }; }
+            }
         }
     }
 
