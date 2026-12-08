@@ -2,6 +2,7 @@
 
 #include "IPrinterAgent.hpp"
 #include "MoonrakerPrinterAgent.hpp"
+#include "SnapmakerU1Slots.hpp"
 
 #include <string>
 #include <vector>
@@ -41,6 +42,12 @@ public:
 
     // Combine filament_type + filament_sub_type into a unified type string
     static std::string combine_filament_type(const std::string& type, const std::string& sub_type);
+
+    // The toolheads read by the last successful filament sync, with nozzle diameter and flow type.
+    std::vector<SnapmakerU1Slot> last_slots() const;
+
+private:
+    std::vector<SnapmakerU1Slot> m_last_slots;
 };
 
 } // namespace Slic3r
