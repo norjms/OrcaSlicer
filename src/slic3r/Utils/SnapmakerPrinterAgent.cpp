@@ -1,4 +1,5 @@
 #include "SnapmakerPrinterAgent.hpp"
+#include "SnapmakerU1Slots.hpp"
 #include "Http.hpp"
 #include "MoonrakerPrinterAgent.hpp"
 #include "IPrinterAgent.hpp"
@@ -260,7 +261,10 @@ std::string SnapmakerPrinterAgent::combine_filament_type(const std::string& type
 
 bool SnapmakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode /*sync_mode*/)
 {
-    std::string url = join_url(device_info.base_url, "/printer/objects/query?print_task_config&filament_detect");
+    // Read only: print_task_config holds what is loaded in each toolhead, filament_detect the NFC tag
+    // data, and the extruder objects each toolhead's nozzle diameter and flow type.
+    std::string url = join_url(device_info.base_url,
+                               "/printer/objects/query?print_task_config&filament_detect&extruder&extruder1&extruder2&extruder3");
 
     std::string response_body;
     bool        success = false;
@@ -297,6 +301,15 @@ bool SnapmakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
     if (json.is_discarded() || !json.contains("result") || !json["result"].contains("status")) {
         BOOST_LOG_TRIVIAL(warning) << "SnapmakerPrinterAgent::fetch_filament_info: Invalid JSON response";
         return false;
+    }
+
+    // Each toolhead's nozzle diameter and flow type, kept for the filament sync's nozzle check.
+    {
+        std::vector<SnapmakerU1Slot> slots;
+        if (parse_snapmaker_u1_slots(json, slots)) {
+            std::lock_guard<std::recursive_mutex> lock(state_mutex);
+            m_last_slots = std::move(slots);
+        }
     }
 
     auto*                    bundle = GUI::wxGetApp().preset_bundle;
@@ -430,8 +443,7 @@ bool SnapmakerPrinterAgent::parse_filament_status(const nlohmann::json&     stat
 
                 if (!filament_id.empty()) {
                     tray.tray_info_idx = filament_id;
-                    BOOST_LOG_TRIVIAL(warning) << "Filament sync: Found profile for slot " << i << ": "
-                                               << filament_id;
+                    BOOST_LOG_TRIVIAL(info) << "Filament sync: Found profile for slot " << i << ": " << filament_id;
                 } else {
                     tray.tray_info_idx = filaments->filament_id_by_type(tray.tray_type);
                     if (tray.tray_info_idx.empty())
@@ -441,7 +453,7 @@ bool SnapmakerPrinterAgent::parse_filament_status(const nlohmann::json&     stat
                 tray.tray_info_idx = map_filament_type_to_generic_id(tray.tray_type);
             }
 
-            // Extract NFC temperature data if available
+            // NFC temperatures, if the spool has a tag
             if (nfc_info.is_array() && i < static_cast<int>(nfc_info.size()) && nfc_info[i].is_object()) {
                 auto& nfc_slot = nfc_info[i];
                 tray.bed_temp  = safe_json_int(nfc_slot, "BED_TEMP");
@@ -457,6 +469,12 @@ bool SnapmakerPrinterAgent::parse_filament_status(const nlohmann::json&     stat
         trays.clear();
         return false;
     }
+}
+
+std::vector<SnapmakerU1Slot> SnapmakerPrinterAgent::last_slots() const
+{
+    std::lock_guard<std::recursive_mutex> lock(state_mutex);
+    return m_last_slots;
 }
 
 } // namespace Slic3r
