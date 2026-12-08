@@ -1079,6 +1079,13 @@ FilamentSyncMode NetworkAgent::get_filament_sync_mode() const
     return FilamentSyncMode::none;
 }
 
+bool NetworkAgent::sends_filament_slot_map() const
+{
+    if (m_printer_agent)
+        return m_printer_agent->sends_filament_slot_map();
+    return true;
+}
+
 bool NetworkAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode)
 {
     if (m_printer_agent) {

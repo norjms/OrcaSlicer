@@ -447,6 +447,14 @@ public:
     virtual FilamentSyncMode get_filament_sync_mode() const { return FilamentSyncMode::none; }
 
     /**
+     * Whether a print started through this agent tells the printer which slot each filament uses.
+     * When it does not, a filament prints on the slot that matches its place in the project's
+     * filament list (filament N on tool N-1), so filament sync must keep that list in slot order
+     * (Overwriting) rather than match filaments to slots by colour (Mapping).
+     */
+    virtual bool sends_filament_slot_map() const { return true; }
+
+    /**
      * Get the camera stream mode for this agent. This value can be deterministic and derived at
      * runtime if the printer supports multiple camera stream modes. E.g. LAN => HTTP/HTTPS/RTSP, Cloud => WebRTC.
      *

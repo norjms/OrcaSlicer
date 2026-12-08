@@ -24,6 +24,8 @@ public:
 
     // Override filament sync (Qidi-specific implementation)
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) override;
+    // print_uploaded_file sets each tool's box slot from the print's slot map.
+    bool sends_filament_slot_map() const override { return true; }
 
     // Builds the SAVE_VARIABLE lines that make each T<n> macro load the Box slot picked for filament n
     static std::string build_tool_slot_script(const std::string& ams_mapping);

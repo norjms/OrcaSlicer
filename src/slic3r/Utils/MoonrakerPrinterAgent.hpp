@@ -73,6 +73,9 @@ public:
 
     // Pull-mode agent (on-demand filament sync)
     FilamentSyncMode get_filament_sync_mode() const override { return FilamentSyncMode::pull; }
+    // SDCARD_PRINT_FILE carries no slot map, so filament N prints on tool N-1 (Snapmaker U1, AFC,
+    // Happy Hare and the rest). Agents that send one override this.
+    bool sends_filament_slot_map() const override { return false; }
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) override;
 
     // JSON helper methods
