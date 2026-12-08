@@ -6779,6 +6779,12 @@ std::optional<Ops::Refusal> Sidebar::sync_ams_list(bool is_from_big_sync_btn)
     Ops::AmsSyncChoice choice;
     choice.direct_sync        = sync_result.direct_sync;
     choice.sync_maps          = sync_result.sync_maps;
+    // A printer that is not told which slot each filament uses prints filament N on tool N-1, so
+    // its filament list has to stay in slot order (see SyncAmsInfoDialog::is_need_show).
+    if (NetworkAgent* agent = devices != nullptr ? devices->get_agent() : nullptr; agent && !agent->sends_filament_slot_map()) {
+        choice.direct_sync = true;
+        choice.sync_maps.clear();
+    }
     choice.every_slot_changed = dlg_res == wxID_YES;
     choice.unknowns_found     = [this](const wxString &detail) {
         MessageDialog dlg(this,
