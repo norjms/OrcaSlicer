@@ -1417,6 +1417,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         bool m_single_extruder_multi_material;
         float m_preheat_time;
         int m_preheat_steps;
+        int m_delta_temperature{0};
         bool m_disable_m73;
         std::string m_printer_model;
 

@@ -3755,6 +3755,14 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat { 0. });
 
+    // Ported from Snapmaker Orca (AGPL-3.0). Spelling of the key kept for profile compatibility.
+    def = this->add("tool_change_temprature_wait", coBool);
+    def->label = L("Wait for the temperature when changing tools");
+    def->tooltip = L("When ooze prevention restores the temperature of the new tool, wait for it to be reached (M109). "
+                     "When off, set it without waiting (M104) so the tool heats while the print continues.");
+    def->mode    = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
 
     def = this->add("support_object_skip_flush", coBool);
     def->set_default_value(new ConfigOptionBool(false));
@@ -7589,6 +7597,17 @@ void PrintConfigDef::init_fff_params()
     def->max = 120;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(30.0));
+
+    // Ported from Snapmaker Orca (AGPL-3.0).
+    def = this->add("delta_temperature", coInt);
+    def->label = L("Preheat delta temperature");
+    def->tooltip = L("Offset added to the temperature of the early preheat command sent before a tool is used. "
+                     "If the target temperature is 220 and this is -30, the tool preheats to 190.");
+    def->sidetext = L(u8"\u2103");	// degrees Celsius, CIS languages need translation
+    def->min     = -50;
+    def->max     = 50;
+    def->mode    = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(0));
 
     def = this->add("preheat_steps", coInt);
     def->label = L("Preheat steps");
