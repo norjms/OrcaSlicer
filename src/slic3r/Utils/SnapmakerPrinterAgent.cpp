@@ -1,9 +1,11 @@
 #include "SnapmakerPrinterAgent.hpp"
+#include "SnapmakerU1Slots.hpp"
 #include "Http.hpp"
 #include "MoonrakerPrinterAgent.hpp"
 #include "IPrinterAgent.hpp"
 #include "NetworkAgentFactory.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/LocalesUtils.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 
 #include "nlohmann/json.hpp"
@@ -30,13 +32,6 @@ constexpr unsigned int UNRANKED_COLOR_DISTANCE = 0xfffffffeu;
 // filament_vendor of the presets Orca ships in OrcaFilamentLibrary, set in that library's own
 // filament/base/fdm_filament_common.json, so every "Generic ..." preset inherits it.
 constexpr const char* GENERIC_FILAMENT_VENDOR = "Generic";
-
-// Safely access a parallel array by index, returning a fallback if out of bounds.
-template<typename T>
-T safe_at(const std::vector<T>& vec, int index, const T& fallback)
-{
-    return (index >= 0 && index < static_cast<int>(vec.size())) ? vec[index] : fallback;
-}
 
 // Parse the RRGGBB part of a colour into 0xRRGGBB, skipping a leading '#' and
 // dropping any alpha channel. Returns false rather than letting std::stoul throw
@@ -260,7 +255,10 @@ std::string SnapmakerPrinterAgent::combine_filament_type(const std::string& type
 
 bool SnapmakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode /*sync_mode*/)
 {
-    std::string url = join_url(device_info.base_url, "/printer/objects/query?print_task_config&filament_detect");
+    // Read only: print_task_config holds what is loaded in each toolhead, filament_detect the NFC tag
+    // data, and the extruder objects each toolhead's nozzle diameter and flow type.
+    std::string url = join_url(device_info.base_url,
+                               "/printer/objects/query?print_task_config&filament_detect&extruder&extruder1&extruder2&extruder3");
 
     std::string response_body;
     bool        success = false;
@@ -299,114 +297,60 @@ bool SnapmakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
         return false;
     }
 
-    // Navigate to result.status.print_task_config
-    if (!json.contains("result") || !json["result"].contains("status") ||
-        !json["result"]["status"].contains("print_task_config")) {
+    // Firmware without print_task_config gets no sync, as before.
+    if (!snapmaker_u1_has_print_task_config(json)) {
         BOOST_LOG_TRIVIAL(warning) << "SnapmakerPrinterAgent::fetch_filament_info: Missing print_task_config in response";
         return false;
     }
 
-    auto& ptc = json["result"]["status"]["print_task_config"];
-
-    // Read parallel arrays from print_task_config
-    auto filament_exist    = ptc.value("filament_exist", std::vector<bool>{});
-    auto filament_type     = ptc.value("filament_type", std::vector<std::string>{});
-    auto filament_sub_type = ptc.value("filament_sub_type", std::vector<std::string>{});
-    auto filament_color    = ptc.value("filament_color_rgba", std::vector<std::string>{});
-    auto filament_vendor   = ptc.value("filament_vendor", std::vector<std::string>{});
-
-    // Every color of a multi-color spool (optional), per slot, e.g.
-    // {"nums": 2, "alpha": 255, "mode": 0, "colors": ["FF0000", "0000FF"]}
-    nlohmann::json color_multi;
-    if (ptc.contains("filament_color_multi"))
-        color_multi = ptc["filament_color_multi"];
-
-    const int slot_count = static_cast<int>(filament_exist.size());
-    if (slot_count == 0) {
-        BOOST_LOG_TRIVIAL(info) << "SnapmakerPrinterAgent::fetch_filament_info: No filament slots reported";
+    std::vector<SnapmakerU1Slot> slots;
+    if (!parse_snapmaker_u1_slots(json, slots) || slots.empty()) {
+        BOOST_LOG_TRIVIAL(warning) << "SnapmakerPrinterAgent::fetch_filament_info: print_task_config has no filament slots";
         return false;
     }
 
-    // Read NFC filament_detect data for temperature info (optional)
+    {
+        std::lock_guard<std::recursive_mutex> lock(state_mutex);
+        m_last_slots = slots;
+    }
+
+    // NFC tag data, for temperatures (optional)
     nlohmann::json nfc_info;
     if (json["result"]["status"].contains("filament_detect") &&
         json["result"]["status"]["filament_detect"].contains("info")) {
         nfc_info = json["result"]["status"]["filament_detect"]["info"];
     }
 
-    static const std::string empty_str;
-    static const std::string default_color = "FFFFFFFF";
+    auto* bundle = GUI::wxGetApp().preset_bundle;
 
     std::vector<AmsTrayData> trays;
-    trays.reserve(slot_count);
-
-    for (int i = 0; i < slot_count; ++i) {
+    trays.reserve(slots.size());
+    for (const SnapmakerU1Slot& slot : slots) {
+        const int i = slot.index;
         AmsTrayData tray;
         tray.slot_index   = i;
-        tray.has_filament = filament_exist[i];
+        tray.has_filament = slot.has_filament;
+        BOOST_LOG_TRIVIAL(info) << "SnapmakerPrinterAgent::fetch_filament_info: T" << i << " "
+                                << (slot.has_filament ? slot.display_name + " #" + slot.color : std::string("empty"))
+                                << ", nozzle " << slot.nozzle_diameter << " " << slot.flow_type;
 
         if (tray.has_filament) {
-            const std::string raw_sub_type = safe_at(filament_sub_type, i, empty_str);
-            tray.tray_type     = combine_filament_type(safe_at(filament_type, i, empty_str), raw_sub_type);
-            tray.tray_color    = safe_at(filament_color, i, empty_str);
-            if (tray.tray_color.empty())
-                tray.tray_color = default_color;
-
-            if (color_multi.is_array() && i < static_cast<int>(color_multi.size()) && color_multi[i].is_object()) {
-                // The colors are optional: a malformed record leaves this slot with its single
-                // color rather than failing the whole sync.
-                try {
-                    const auto& multi = color_multi[i];
-                    if (multi.contains("colors") && multi["colors"].is_array()) {
-                        const auto& colors = multi["colors"];
-                        // Use no more colors than the record says it holds
-                        size_t count = colors.size();
-                        if (multi.contains("nums") && multi["nums"].is_number_integer())
-                            count = std::min(count, static_cast<size_t>(std::max(multi["nums"].get<int>(), 0)));
-
-                        // RRGGBB colors with one alpha for the spool
-                        const int alpha = multi.contains("alpha") && multi["alpha"].is_number() ?
-                                              static_cast<int>(std::clamp(multi["alpha"].get<double>(), 0.0, 255.0)) :
-                                              255;
-                        char alpha_hex[3];
-                        std::snprintf(alpha_hex, sizeof(alpha_hex), "%02X", static_cast<unsigned>(alpha));
-
-                        std::vector<std::string> tray_colors;
-                        for (size_t c = 0; c < count; ++c) {
-                            if (!colors[c].is_string())
-                                continue;
-                            std::string value = colors[c].get<std::string>();
-                            tray_colors.push_back(value.size() == 6 ? value + alpha_hex : value);
-                        }
-                        if (tray_colors.size() > 1) {
-                            tray.tray_colors = std::move(tray_colors);
-                            // Mode 0 = co-extruded (segments), other modes = gradient
-                            tray.colors_gradient = safe_json_int(multi, "mode") != 0;
-                        }
-                    }
-                } catch (const nlohmann::json::exception& e) {
-                    tray.tray_colors.clear();
-                    tray.colors_gradient = false;
-                    BOOST_LOG_TRIVIAL(warning) << "SnapmakerPrinterAgent::fetch_filament_info: Ignoring malformed "
-                                                  "filament_color_multi for slot " << i << ": " << e.what();
-                }
+            tray.tray_type  = combine_filament_type(slot.type, slot.sub_type);
+            tray.tray_color = slot.color;
+            if (slot.colors.size() > 1) {
+                tray.tray_colors     = slot.colors;
+                tray.colors_gradient = slot.colors_gradient;
             }
 
-            auto* bundle = GUI::wxGetApp().preset_bundle;
-            // Try to find a matching preset for this filament based on vendor, type and color.
-            // If not found, default to traditional search by type only or generic type mapping.
+            // The closest preset by vendor, type, sub type and colour; else the first preset of the
+            // type, or the generic library preset.
             if (bundle) {
-                std::string vendor   = safe_at(filament_vendor, i, empty_str);
-                std::string sub_type = raw_sub_type;
-                if (trim_and_upper(sub_type) == "NONE")
-                    sub_type.clear();
-                std::string filament_id = find_closest_color_preset_by_vendor_and_type(bundle->filaments, vendor, tray.tray_type,
-                                                                                       sub_type, tray.tray_color);
-
+                std::string filament_id = find_closest_color_preset_by_vendor_and_type(bundle->filaments, slot.vendor,
+                                                                                       tray.tray_type, slot.sub_type,
+                                                                                       tray.tray_color);
                 if (!filament_id.empty()) {
                     tray.tray_info_idx = filament_id;
-                    BOOST_LOG_TRIVIAL(warning) << "Filament sync: Found profile for slot " << i << ": "
-                                               << filament_id;
+                    BOOST_LOG_TRIVIAL(info) << "Filament sync: Found profile for slot " << i << ": " << filament_id;
                 } else {
                     tray.tray_info_idx = bundle->filaments.filament_id_by_type(tray.tray_type);
                     if (tray.tray_info_idx.empty())
@@ -416,7 +360,7 @@ bool SnapmakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
                 tray.tray_info_idx = map_filament_type_to_generic_id(tray.tray_type);
             }
 
-            // Extract NFC temperature data if available
+            // NFC temperatures, if the spool has a tag
             if (nfc_info.is_array() && i < static_cast<int>(nfc_info.size()) && nfc_info[i].is_object()) {
                 auto& nfc_slot = nfc_info[i];
                 tray.bed_temp  = safe_json_int(nfc_slot, "BED_TEMP");
@@ -428,8 +372,38 @@ bool SnapmakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
         trays.emplace_back(std::move(tray));
     }
 
-    build_ams_payload(1, slot_count - 1, trays);
+    build_ams_payload(1, static_cast<int>(slots.size()) - 1, trays);
     return true;
+}
+
+std::vector<SnapmakerU1Slot> SnapmakerPrinterAgent::last_slots() const
+{
+    std::lock_guard<std::recursive_mutex> lock(state_mutex);
+    return m_last_slots;
+}
+
+std::vector<PrinterToolheadNozzle> SnapmakerPrinterAgent::get_toolhead_nozzles() const
+{
+    const std::vector<SnapmakerU1Slot> slots = last_slots();
+    int count = 0;
+    for (const SnapmakerU1Slot& slot : slots)
+        count = std::max(count, slot.index + 1);
+    std::vector<PrinterToolheadNozzle> nozzles(size_t(std::max(count, 0)));
+    for (const SnapmakerU1Slot& slot : slots) {
+        if (slot.index < 0 || slot.nozzle_diameter.empty())
+            continue;
+        PrinterToolheadNozzle& nozzle = nozzles[size_t(slot.index)];
+        nozzle.diameter = string_to_double_decimal_point(slot.nozzle_diameter);
+        // The parser falls back to "standard" when the firmware gives no flow type, so the flow type
+        // is only trusted when the extruder object reported the nozzle as well.
+        if (slot.flow_type == "high_flow")
+            nozzle.high_flow = 1;
+        else if (slot.flow_type == "standard")
+            nozzle.high_flow = 0;
+    }
+    if (std::none_of(nozzles.begin(), nozzles.end(), [](const PrinterToolheadNozzle& n) { return n.diameter > 0.; }))
+        nozzles.clear();
+    return nozzles;
 }
 
 } // namespace Slic3r

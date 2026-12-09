@@ -1438,6 +1438,39 @@ if (WIN32 AND DEFINED ENV{ORCA_SIGN_KMS_KEY})
     set(CPACK_NSIS_EXTRA_PREINSTALL_COMMANDS "!include \\\"${_orca_sign_nsh_path}\\\"")
 endif ()
 
+# H3C fork only, not for upstream: bundle a Studio-tagged Open Bamboo network plug-in and put it
+# where Orca loads it. An H3C raises HMS 0500-0500-0001-0031 for app certificates installed without
+# Bambu Studio's c_type/c_capability tag, which upstream Open Bamboo leaves out. Configure with
+# -DORCA_H3C_OPEN_BAMBOO_DIR=<folder holding bambu_networking*.dll>. The files are installed next to
+# orca-slicer.exe, so any copy there is the tagged one too, and the installer copies them into
+# %APPDATA%\OrcaSlicer\plugins, the folder Orca loads the versioned plug-in from, keeping the first
+# file it replaces as <name>.bak-before-h3c-installer. Uninstalling leaves that folder alone, like the rest of the
+# user's data.
+set(ORCA_H3C_OPEN_BAMBOO_DIR "" CACHE PATH "H3C fork: folder with Studio-tagged Open Bamboo plug-in files to bundle")
+if (WIN32 AND ORCA_H3C_OPEN_BAMBOO_DIR)
+    file(GLOB _h3c_ob_files "${ORCA_H3C_OPEN_BAMBOO_DIR}/bambu_networking*.dll")
+    if (NOT _h3c_ob_files)
+        message(FATAL_ERROR "ORCA_H3C_OPEN_BAMBOO_DIR has no bambu_networking*.dll: ${ORCA_H3C_OPEN_BAMBOO_DIR}")
+    endif ()
+    install(FILES ${_h3c_ob_files} DESTINATION ".")
+    set(_h3c_plugins "$APPDATA\\OrcaSlicer\\plugins")
+    set(_h3c_nsh "; H3C fork: copy the bundled Open Bamboo plug-in into the user's plug-in folder\nSetShellVarContext current\nCreateDirectory \"${_h3c_plugins}\"\n")
+    foreach (_h3c_f IN LISTS _h3c_ob_files)
+        get_filename_component(_h3c_n "${_h3c_f}" NAME)
+        message(STATUS "H3C: bundling Open Bamboo plug-in ${_h3c_n}")
+        string(APPEND _h3c_nsh
+            "IfFileExists \"${_h3c_plugins}\\${_h3c_n}\" 0 +3\n"
+            "IfFileExists \"${_h3c_plugins}\\${_h3c_n}.bak-before-h3c-installer\" +2 0\n"
+            "CopyFiles /SILENT \"${_h3c_plugins}\\${_h3c_n}\" \"${_h3c_plugins}\\${_h3c_n}.bak-before-h3c-installer\"\n"
+            "CopyFiles /SILENT \"$INSTDIR\\${_h3c_n}\" \"${_h3c_plugins}\"\n")
+    endforeach ()
+    string(APPEND _h3c_nsh "StrCmp $SV_ALLUSERS \"AllUsers\" 0 +2\nSetShellVarContext all\n")
+    file(WRITE "${CMAKE_BINARY_DIR}/h3c_open_bamboo.nsh" "${_h3c_nsh}")
+    file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}/h3c_open_bamboo.nsh" _h3c_nsh_path)
+    string(REPLACE "\\" "\\\\" _h3c_nsh_path "${_h3c_nsh_path}")
+    set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS "!include \\\"${_h3c_nsh_path}\\\"")
+endif ()
+
 set(CPACK_WIX_UPGRADE_GUID "058245e8-20e0-4a95-9ab7-1acfe17ad511")
 set(CPACK_GENERATOR NSIS)
 include(CPack)

@@ -42,6 +42,7 @@
 #include <exception>
 #include <deque>
 #include <cstdio>
+#include <cerrno>
 #include <cstring>
 #include <cctype>
 #include <cstdlib>
@@ -100,6 +101,20 @@ static const int   DEFAULT_FILAMENT_VITRIFICATION_TEMPERATURE = 0;
 static const Slic3r::Vec3f DEFAULT_EXTRUDER_OFFSET = Slic3r::Vec3f::Zero();
 
 namespace Slic3r {
+
+// Orca: per-extruder hotend cooling rate once the hotend is parked on a rack (H3C). A nil (NaN) or
+// missing entry falls back to that extruder's hotend_cooling_rate, so printers without a rack keep
+// their existing pre-heat timing.
+static std::vector<double> resolve_rack_cooling_rates(const std::vector<double> &on_rack, const std::vector<double> &cooling)
+{
+    const size_t n = std::max(on_rack.size(), cooling.size());
+    std::vector<double> out(n, 2.0);
+    for (size_t i = 0; i < n; ++i) {
+        const double fallback = cooling.empty() ? 2.0 : cooling[std::min(i, cooling.size() - 1)];
+        out[i] = (i < on_rack.size() && !std::isnan(on_rack[i])) ? on_rack[i] : fallback;
+    }
+    return out;
+}
 
 const std::vector<std::string> GCodeProcessor::Reserved_Tags = {
     " FEATURE: ",
@@ -885,11 +900,17 @@ public:
     {
         if (m_buffer.empty())
             return;
+        errno = 0;
         fwrite(m_buffer.data(), 1, m_buffer.size(), m_out.f);
         if (ferror(m_out.f)) {
+            // Below the message, the system error says what went wrong.
+            const int   error   = errno;
+            std::string message = m_error_message;
+            if (error != 0)
+                message += (message.back() == '\n' ? "" : "\n") + std::string(::strerror(error)) + "\n";
             m_out.close();
             boost::nowide::remove(m_out_path.c_str());
-            throw Slic3r::RuntimeError(m_error_message);
+            throw Slic3r::RuntimeError(message);
         }
         m_file_pos += m_buffer.size();
         m_buffer.clear();
@@ -1587,7 +1608,7 @@ void GCodeProcessor::run_post_process()
                             const int real_tool = tool_number < m_physical_extruder_map.size() ? m_physical_extruder_map[tool_number] : tool_number;
                             std::string comment = "preheat T" + std::to_string(real_tool) +
                                                 " time: " + std::to_string((int) std::round(time_diffs[0])) + "s";
-                            return GCodeWriter::set_temperature(temperature, this->m_flavor, false, real_tool, comment);
+                            return GCodeWriter::set_temperature(temperature + m_delta_temperature, this->m_flavor, false, real_tool, comment);
                         }
                     },
                     // line replacer
@@ -2035,6 +2056,7 @@ void GCodeProcessor::run_second_pass_injection()
                 m_has_filament_switcher,
                 m_filament_pre_cooling_temp,
                 m_hotend_cooling_rate,
+                m_hotend_cooling_rate_on_rack,
                 m_hotend_heating_rate,
                 m_skippable_blocks,
                 m_extruder_max_nozzle_count,
@@ -2337,7 +2359,10 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
 
     int extruder_id = get_valid_extruder_id(block.last_nozzle_id);
     float ext_heating_rate = value_at_or_front(heating_rate, extruder_id, 1.0);
+    // Cooling right after extruding differs from cooling once the hotend is completely free: printers that
+    // park it on a rack away from the toolhead (H3C) cool slower there. The two rates are equal elsewhere.
     float ext_cooling_rate = value_at_or_front(cooling_rate, extruder_id, 1.0);
+    float ext_cooling_rate_when_free = value_at_or_front(cooling_rate_on_rack, extruder_id, double(ext_cooling_rate));
 
     auto add_M104_lines = [&](int gcode_id, int target_extruder, int target_temp, int target_filament, bool skippable, int next_filament_idx, int next_nozzle_id, TimeProcessor::InsertLineType type, const std::string& comment = std::string()) {
         auto format_line_M104 = [&](int target_extruder, int target_temp, int target_filament, bool skippable, int next_filament_idx, int next_nozzle_id, const std::string& comment = std::string()) -> std::vector<std::string> {
@@ -2413,7 +2438,7 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
         return;
     }
     // perform cooling first and then perform heating
-    float mid_temp = std::max(room_temperature, (curr_temp * ext_heating_rate + target_temp * ext_cooling_rate - complete_free_time_gap * ext_cooling_rate * ext_heating_rate) / (ext_cooling_rate + ext_heating_rate));
+    float mid_temp = std::max(room_temperature, (curr_temp * ext_heating_rate + target_temp * ext_cooling_rate_when_free - complete_free_time_gap * ext_cooling_rate_when_free * ext_heating_rate) / (ext_cooling_rate_when_free + ext_heating_rate));
     float heating_temp = target_temp - mid_temp;
     float heating_start_time = move_iter_upper->time[valid_machine_id] - heating_temp / ext_heating_rate;
     auto heating_move_iter = std::upper_bound(move_iter_lower, move_iter_upper + 1, heating_start_time, [valid_machine_id = this->valid_machine_id](float time, const GCodeProcessorResult::MoveVertex& a) { return time < a.time[valid_machine_id]; });
@@ -2424,7 +2449,7 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
 
     // get the insert pos of heat cmd and recalculate time gap and delta temp
     float real_cooling_time = heating_move_iter->time[valid_machine_id] - move_iter_lower->time[valid_machine_id];
-    int real_delta_temp = std::min((int) (real_cooling_time * ext_cooling_rate), (int) curr_temp);
+    int real_delta_temp = std::min((int) (real_cooling_time * ext_cooling_rate_when_free), (int) curr_temp);
     if (real_delta_temp == 0)
         return;
     int cooling_temp = std::max((int) room_temperature, (int) curr_temp - real_delta_temp);
@@ -2787,6 +2812,8 @@ bool GCodeProcessor::contains_reserved_tag(const std::string& gcode, std::string
     auto& _tags = s_IsBBLPrinter ? Reserved_Tags : Reserved_Tags_compatible;
     parser.parse_buffer(gcode, [&ret, &found_tag, _tags](GCodeReader& parser, const GCodeReader::GCodeLine& line) {
         std::string comment = line.raw();
+        // Orca: an indented tag is processed as a tag too, see process_gcode_line()
+        comment.erase(0, std::min(comment.find_first_not_of(" \t"), comment.size()));
         if (comment.length() > 2 && comment.front() == ';') {
             comment = comment.substr(1);
             for (const std::string& s : _tags) {
@@ -2815,6 +2842,8 @@ bool GCodeProcessor::contains_reserved_tags(const std::string& gcode, unsigned i
     auto& _tags = is_bbl_printer ? Reserved_Tags : Reserved_Tags_compatible;
     parser.parse_buffer(gcode, [&ret, &found_tag, max_count, _tags](GCodeReader& parser, const GCodeReader::GCodeLine& line) {
         std::string comment = line.raw();
+        // Orca: an indented tag is processed as a tag too, see process_gcode_line()
+        comment.erase(0, std::min(comment.find_first_not_of(" \t"), comment.size()));
         if (comment.length() > 2 && comment.front() == ';') {
             comment = comment.substr(1);
             for (const std::string& s : _tags) {
@@ -3154,6 +3183,7 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
     m_is_XL_printer = is_XL_printer(config);
     m_preheat_time = config.preheat_time;
     m_preheat_steps = config.preheat_steps;
+    m_delta_temperature = config.delta_temperature;
     // sanity check
     if(m_preheat_steps < 1)
         m_preheat_steps = 1;
@@ -3176,6 +3206,7 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
         m_filament_types[idx] = config.filament_type.get_at(idx);
     m_nozzle_diameter                    = config.nozzle_diameter.values;
     m_hotend_cooling_rate                = config.hotend_cooling_rate.values;
+    m_hotend_cooling_rate_on_rack        = resolve_rack_cooling_rates(config.hotend_cooling_rate_on_rack.values, m_hotend_cooling_rate);
     m_hotend_heating_rate                = config.hotend_heating_rate.values;
     m_filament_pre_cooling_temp          = config.filament_pre_cooling_temperature.values;
     m_filament_preheat_temperature_delta = config.filament_preheat_temperature_delta.values;
@@ -3370,6 +3401,9 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
     const ConfigOptionFloatsNullable* hotend_cooling_rate = config.option<ConfigOptionFloatsNullable>("hotend_cooling_rate");
     if (hotend_cooling_rate != nullptr)
         m_hotend_cooling_rate = hotend_cooling_rate->values;
+    const ConfigOptionFloatsNullable* hotend_cooling_rate_on_rack = config.option<ConfigOptionFloatsNullable>("hotend_cooling_rate_on_rack");
+    m_hotend_cooling_rate_on_rack = resolve_rack_cooling_rates(
+        hotend_cooling_rate_on_rack != nullptr ? hotend_cooling_rate_on_rack->values : std::vector<double>{}, m_hotend_cooling_rate);
 
     const ConfigOptionFloatsNullable* hotend_heating_rate = config.option<ConfigOptionFloatsNullable>("hotend_heating_rate");
     if (hotend_heating_rate != nullptr)
@@ -3752,6 +3786,7 @@ void GCodeProcessor::reset()
     m_processing_homing_move = false;
     m_exclusion_volume_path_checker.clear();
     m_cached_position.reset();
+    m_klipper_gcode_states.clear();
     m_wiping = false;
     m_flushing = false;
     m_virtual_flushing = false;
@@ -3808,7 +3843,7 @@ void GCodeProcessor::reset()
     // each slice.
     m_filament_types.clear();
     m_nozzle_diameter.clear();
-    m_hotend_cooling_rate = m_hotend_heating_rate = { 2.f };
+    m_hotend_cooling_rate = m_hotend_heating_rate = m_hotend_cooling_rate_on_rack = { 2.f };
     m_filament_pre_cooling_temp = { 0 };
     m_filament_preheat_temperature_delta.clear();
     m_enable_pre_heating = false;
@@ -3848,6 +3883,7 @@ void GCodeProcessor::reset()
     m_g29_time_added = false;
     m_preheat_time = 0.f;
     m_preheat_steps = 1;
+    m_delta_temperature = 0;
 }
 
 static inline const char* skip_whitespaces(const char *begin, const char *end) {
@@ -4230,6 +4266,16 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
             process_SET_PRESSURE_ADVANCE(line);
             return;
         }
+        if (ascii_iequals(cmd, "SAVE_GCODE_STATE"))
+        {
+            process_SAVE_GCODE_STATE(line);
+            return;
+        }
+        if (ascii_iequals(cmd, "RESTORE_GCODE_STATE"))
+        {
+            process_RESTORE_GCODE_STATE(line);
+            return;
+        }
     }
 
     if (cmd.length() > 1) {
@@ -4237,10 +4283,15 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
         m_command_processor.process_comand(cmd, line);
     }
     else {
-        const std::string &comment = line.raw();
+        // Orca: skip the indentation before the ';', as parse_file() does when a .gcode file is opened, so an
+        // indented ";VG1" or tag (e.g. inside a custom G-code {if} block) is processed like an unindented one.
+        const std::string &raw = line.raw();
+        const char *raw_end = raw.data() + raw.size();
+        const char *comment_begin = skip_whitespaces(raw.data(), raw_end);
+        const std::string_view comment(comment_begin, raw_end - comment_begin);
         if (comment.length() > 2 && comment.front() == ';')
         {
-            std::string comment_content = comment.substr(1); // only format like ";V{cmd}" is valid
+            std::string comment_content(comment.substr(1)); // only format like ";V{cmd}" is valid
             if (comment_content[0] == 'V' || comment_content[0] == 'v') {
                 GCodeReader reader;
                 GCodeReader::GCodeLine new_line;
@@ -6728,6 +6779,68 @@ void GCodeProcessor::process_SET_PRESSURE_ADVANCE(const GCodeReader::GCodeLine& 
     }
 }
 
+// Value of a Klipper "KEY=value" parameter, or the fallback when the line has none.
+static std::string klipper_param(const std::string& raw, const char* key, const std::string& fallback)
+{
+    // Klipper cuts the line at the first ';' before it reads the parameters.
+    const std::string command = raw.substr(0, raw.find(';'));
+    const std::regex regex(std::string(R"((?:^|\s))") + key + R"(\s*=\s*(\S+))", std::regex::icase);
+    std::smatch matches;
+    return std::regex_search(command, matches, regex) && matches.size() > 1 ? matches[1].str() : fallback;
+}
+
+void GCodeProcessor::process_SAVE_GCODE_STATE(const GCodeReader::GCodeLine& line)
+{
+    KlipperGCodeState& state = m_klipper_gcode_states[klipper_param(line.raw(), "NAME", "default")];
+    state.origin                   = m_origin;
+    state.axis_origin_known        = m_axis_origin_known;
+    state.position                 = m_end_position;
+    state.axis_position_known      = m_axis_position_known;
+    state.e_position               = m_end_position[E];
+    state.global_positioning_type  = m_global_positioning_type;
+    state.e_local_positioning_type = m_e_local_positioning_type;
+    state.feedrate                 = m_feedrate;
+}
+
+void GCodeProcessor::process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& line)
+{
+    // Klipper reports an error for an unknown name and changes nothing.
+    const auto it = m_klipper_gcode_states.find(klipper_param(line.raw(), "NAME", "default"));
+    if (it == m_klipper_gcode_states.end())
+        return;
+
+    const KlipperGCodeState& state = it->second;
+    // Klipper restores the G92 offsets, so later moves use the coordinates in force at save time.
+    for (unsigned char a = X; a <= Z; ++a)
+        m_origin[a] = state.origin[a];
+    m_axis_origin_known = state.axis_origin_known;
+
+    // MOVE=1 travels back to the saved position, at MOVE_SPEED (mm/s) or the restored speed.
+    if (klipper_param(line.raw(), "MOVE", "0") != "0") {
+        float speed = state.feedrate;
+        try {
+            const float move_speed = std::stof(klipper_param(line.raw(), "MOVE_SPEED", ""));
+            if (std::isfinite(move_speed) && move_speed > 0.0f)
+                speed = move_speed;
+        } catch (const std::exception&) {
+            // No usable MOVE_SPEED: keep the restored speed.
+        }
+        m_global_positioning_type = EPositioningType::Absolute;
+        process_G1({ double(state.position[X]) - m_origin[X], double(state.position[Y]) - m_origin[Y],
+                     double(state.position[Z]) - m_origin[Z], std::nullopt },
+                   double(speed) / MMMIN_TO_MMSEC);
+        m_axis_position_known = state.axis_position_known;
+    }
+
+    m_global_positioning_type  = state.global_positioning_type;
+    m_e_local_positioning_type = state.e_local_positioning_type;
+    m_feedrate                 = state.feedrate;
+    // Klipper keeps the extruder where it is and shifts the E offset, so the G-code E value
+    // reads as it did at save time.
+    m_origin[E]       = state.origin[E];
+    m_end_position[E] = state.e_position;
+}
+
 void GCodeProcessor::process_M107(const GCodeReader::GCodeLine& line)
 {
     m_fan_speed = 0.0f;
@@ -7127,7 +7240,13 @@ void GCodeProcessor::process_M702(const GCodeReader::GCodeLine& line)
         // M702 C is expected to be sent by the custom end G-code when finalizing a print.
         // The MK3 unit shall unload and park the active filament into the MMU2 unit.
         m_time_processor.extruder_unloaded = true;
-        simulate_st_synchronize(get_filament_unload_time(filament_id));
+        const float unload_time = get_filament_unload_time(filament_id);
+        if (filament_id >= 0) {
+            m_result.lock();
+            m_result.print_statistics.unload_time_per_filament[static_cast<size_t>(filament_id)] += unload_time;
+            m_result.unlock();
+        }
+        simulate_st_synchronize(unload_time);
     }
 }
 
@@ -7420,11 +7539,14 @@ void GCodeProcessor::process_filament_change(int id, int nozzle_id)
             const float t = get_filament_unload_time(static_cast<size_t>(old_filament_in_extruder));
             extra_time += t;
             m_result.print_statistics.total_filament_unload_time += t; // Orca-only stat
+            m_result.print_statistics.unload_time_per_filament[static_cast<size_t>(old_filament_in_extruder)] += t;
         }
         m_time_processor.extruder_unloaded = false;
         const float t = get_filament_load_time(static_cast<size_t>(new_filament_id));
         extra_time += t;
         m_result.print_statistics.total_filament_load_time += t;       // Orca-only stat
+        if (new_filament_id >= 0)
+            m_result.print_statistics.load_time_per_filament[static_cast<size_t>(new_filament_id)] += t;
         if (filament_in_nozzle_change && old_filament_in_nozzle != -1)
             m_result.print_statistics.total_flush_filament_changes += 1;
     }
@@ -7548,6 +7670,11 @@ void GCodeProcessor::process_filament_change(int id)
         m_result.print_statistics.total_extruder_changes += extruder_changes_delta;
         m_result.print_statistics.total_filament_load_time += filament_load_time_delta;
         m_result.print_statistics.total_filament_unload_time += filament_unload_time_delta;
+        // Every load here is of next_filament_id and every unload of prev_filament_id.
+        if (filament_load_time_delta > 0.0f && next_filament_id >= 0)
+            m_result.print_statistics.load_time_per_filament[static_cast<size_t>(next_filament_id)] += filament_load_time_delta;
+        if (filament_unload_time_delta > 0.0f && prev_filament_id >= 0)
+            m_result.print_statistics.unload_time_per_filament[static_cast<size_t>(prev_filament_id)] += filament_unload_time_delta;
         m_result.print_statistics.total_tool_change_time += tool_change_time_delta;
         m_result.unlock();
     }
@@ -8171,6 +8298,7 @@ void GCodeProcessor::process_filaments(CustomGCode::Type code)
 
     if (code == CustomGCode::ToolChange) {
         m_used_filaments.process_model_cache(this);
+        m_used_filaments.process_wipe_tower_cache(this);
         m_used_filaments.process_support_cache(this);
         m_used_filaments.process_total_volume_cache(this);
         //BBS: reset remaining filament

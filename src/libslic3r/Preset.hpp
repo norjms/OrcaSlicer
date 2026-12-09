@@ -481,6 +481,9 @@ protected:
     Preset() = default;
 };
 
+void extend_parent_extruders_to_child(DynamicPrintConfig& parent_config, const DynamicPrintConfig& child_config, Preset::Type type);
+void pad_printer_variant_vectors(DynamicPrintConfig &config);
+
 bool is_compatible_with_print  (const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_print, const PresetWithVendorProfile &active_printer);
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer, const DynamicPrintConfig *extra_config);
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer);
@@ -702,6 +705,11 @@ public:
     // All presets are marked as not modified and the new preset is activated.
     //BBS: add project embedded preset logic
     void            save_current_preset(const std::string &new_name, bool detach = false, bool save_to_project = false, Preset* _curr_preset = nullptr);
+    // Runs on the config save_current_preset is about to store, with the selected (saved) preset's
+    // config for context, so values derived from others stay in step whichever dialog saves. The GUI
+    // installs it (plugin_hooks::install); without one, configs are saved as they are.
+    using BeforeSaveFn = std::function<void(Preset::Type type, DynamicPrintConfig &config, const DynamicPrintConfig &selected)>;
+    static void     set_before_save_fn(BeforeSaveFn fn) { s_before_save_fn = std::move(fn); }
     // Insert a standalone user preset holding the full resolved config (no inheritance,
     // no vendor links): the libslic3r equivalent of "Detach from parent". Takes a
     // resolved config, clears parent/vendor/alias metadata, stamps filament_settings_id.
@@ -888,6 +896,10 @@ public:
     }
     void            update_compatible(const PresetWithVendorProfile &active_printer, const PresetWithVendorProfile *active_print, PresetSelectCompatibleType select_other_if_incompatible)
         { this->update_compatible(active_printer, active_print, select_other_if_incompatible, [](const Preset&) -> int { return 0; }); }
+    // Multi nozzle diameter: printer presets (sibling nozzle sizes of the active printer) whose presets also count
+    // as compatible during the next update_compatible(). The caller clears the list right after.
+    void            set_extra_compatible_printers(const std::vector<std::string> &printer_names) { m_extra_compatible_printers = printer_names; }
+    void            clear_extra_compatible_printers() { m_extra_compatible_printers.clear(); }
 
     size_t          num_visible() const { return std::count_if(m_presets.begin(), m_presets.end(), [](const Preset &preset){return preset.is_visible;}); }
 
@@ -966,6 +978,8 @@ protected:
     void            set_custom_preset_alias(Preset &preset);
 
 private:
+    static BeforeSaveFn s_before_save_fn;
+
     // A preset file and its .info as read from disk, std::nullopt for one that is missing.
     struct PresetFilesOnDisk
     {
@@ -1079,6 +1093,7 @@ private:
         { return const_cast<PresetCollection*>(this)->find_preset_renamed(name); }
 
     size_t update_compatible_internal(const PresetWithVendorProfile &active_printer, const PresetWithVendorProfile *active_print, PresetSelectCompatibleType unselect_if_incompatible);
+    std::vector<std::string> m_extra_compatible_printers;
 public:
     static bool                     is_dirty(const Preset *edited, const Preset *reference);
     static std::vector<std::string> dirty_options(const Preset *edited, const Preset *reference, const bool deep_compare = false);

@@ -75,6 +75,8 @@
 #include <wx/imaglist.h>
 #include <wx/settings.h>
 #include <wx/filedlg.h>
+#include <wx/textentry.h>
+#include <wx/window.h>
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
@@ -91,6 +93,7 @@
 #include "slic3r/Utils/PresetUpdater.hpp"
 #include "slic3r/plugin/PluginConfig.hpp"
 #include "slic3r/plugin/PluginManager.hpp"
+#include "slic3r/plugin/host/PluginPrinterAssets.hpp"
 #include "Plater.hpp"
 #include "PartPlate.hpp"
 #include "ParamsDialog.hpp"
@@ -535,10 +538,9 @@ void Tab::create_preset_tab()
         });
     m_tabctrl->Bind(wxEVT_TAB_SEL_CHANGED, [this](wxCommandEvent& event) {
 #ifdef __linux__
-        // Events queue is opposite On Linux. wxEVT_SET_FOCUS invokes after wxEVT_TAB_SEL_CHANGED,
-        // and a result wxEVT_KILL_FOCUS doesn't invoke for the TextCtrls.
-        // So, call SetFocus explicitly for this control before changing of the selection
-        m_tabctrl->SetFocus();
+        // On Linux a text field on the old page gets its kill-focus event only if the focus moves off it first.
+        if (dynamic_cast<wxTextEntryBase*>(wxWindow::FindFocus()) != nullptr)
+            m_tabctrl->SetFocus();
 #endif
             if (!m_disable_tree_sel_changed_event && !m_pages.empty()) {
                 if (m_page_switch_running)
@@ -2148,7 +2150,7 @@ void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
         }
     }
 
-    // Keep this preset's "plugins" manifest in sync when a plugin picker changes, so full_config() and
+    // Keep this preset's plugin manifest in sync when a plugin picker changes, so full_config() and
     // save_to_json() always find resolved "name;uuid;capability" references and rebuild it nowhere else.
     // Also drop any plugin config override entries for a capability the change just stopped
     // referencing (e.g. a plugin removed from slicing_pipeline_plugin), so a saved preset never
@@ -2773,8 +2775,18 @@ void Tab::apply_searcher()
 
 void Tab::cache_config_diff(const std::vector<std::string>& selected_options, const DynamicPrintConfig* config/* = nullptr*/)
 {
+    const DynamicPrintConfig& source = config ? *config : m_presets->get_edited_preset().config;
     m_cache_options = selected_options;
-    m_cache_config.apply_only(config ? *config : m_presets->get_edited_preset().config, selected_options);
+    m_cache_config.apply_only(source, selected_options);
+    // Bed files from printer asset packs travel with their packs' manifest entries, so the target can
+    // name packs that are not installed here (apply_config_from_cache).
+    m_cache_printer_plugins.reset();
+    const bool moves_bed_files = std::any_of(selected_options.begin(), selected_options.end(), [](const std::string& key) {
+        return key == "bed_custom_texture" || key == "bed_custom_model";
+    });
+    if (m_type == Preset::TYPE_PRINTER && moves_bed_files)
+        if (const auto* manifest = source.option<ConfigOptionStrings>("printer_plugins"))
+            m_cache_printer_plugins = *manifest;
 }
 
 void Tab::apply_config_from_cache()
@@ -2786,9 +2798,14 @@ void Tab::apply_config_from_cache()
         was_applied = static_cast<TabPrinter*>(this)->apply_extruder_cnt_from_cache();
 
     if (!m_cache_config.empty()) {
-        m_presets->get_edited_preset().config.apply_only(m_cache_config, m_cache_options);
+        DynamicPrintConfig& edited = m_presets->get_edited_preset().config;
+        edited.apply_only(m_cache_config, m_cache_options);
+        // Name the packs the transferred bed files come from, so the notices and the saved manifest match.
+        if (m_cache_printer_plugins)
+            update_printer_asset_plugins(edited, &*m_cache_printer_plugins);
         m_cache_config.clear();
         m_cache_options.clear();
+        m_cache_printer_plugins.reset();
 
         was_applied = true;
     }
@@ -3271,7 +3288,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("enable_overhang_speed", "speed_settings_overhang_speed#slow-down-for-overhang", 0);
 
         optgroup->append_single_option_line("slowdown_for_curled_perimeters", "speed_settings_overhang_speed#slow-down-for-curled-perimeters", 0);
-        Line line = { L("Overhang speed"), L("This is the speed for various overhang degrees. Overhang degrees are expressed as a percentage of line width. 0 speed means no slowing down for the overhang degree range and wall speed is used") };
+        Line line = { L("Overhang speed"), optgroup->get_option("overhang_1_4_speed", 0).opt.tooltip };
         line.label_path = "speed_settings_overhang_speed#speed";
         line.append_option(optgroup->get_option("overhang_1_4_speed", 0));
         line.append_option(optgroup->get_option("overhang_2_4_speed", 0));
@@ -3401,6 +3418,10 @@ void TabPrint::build()
         optgroup->append_single_option_line("enable_tower_interface_cooldown_during_tower", "multimaterial_settings_prime_tower#cool-down-from-interface-boost-during-prime-tower");
         optgroup->append_single_option_line("prime_tower_enable_framework", "multimaterial_settings_prime_tower#internal-ribs");
         optgroup->append_single_option_line("prime_tower_width", "multimaterial_settings_prime_tower#width");
+        // Hotend rack printers (H3C): tower speed and the slowdown before the toolhead leaves it.
+        optgroup->append_single_option_line("prime_tower_feedrate_factor", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_tail_speed_factor", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_tail_slowdown_volume", "multimaterial_settings_prime_tower");
         optgroup->append_single_option_line("belt_purge_tower_width", "multimaterial_settings_prime_tower#belt-purge-tower-width");
         optgroup->append_single_option_line("prime_volume", "multimaterial_settings_prime_tower#prime-volume");
         optgroup->append_single_option_line("prime_tower_brim_width", "multimaterial_settings_prime_tower#brim-width");
@@ -3410,6 +3431,20 @@ void TabPrint::build()
         optgroup->append_single_option_line("wipe_tower_extra_spacing", "multimaterial_settings_prime_tower#wipe-tower-purge-lines-spacing");
         optgroup->append_single_option_line("wipe_tower_extra_flow", "multimaterial_settings_prime_tower#extra-flow-for-purge");
         optgroup->append_single_option_line("wipe_tower_max_purge_speed", "multimaterial_settings_prime_tower#maximum-wipe-tower-print-speed");
+        // Ported from Bambu Studio with its prime tower. Line widths and acceleration are developer mode options there too.
+        optgroup->append_single_option_line("prime_tower_acceleration", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_line_width", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_ramming_line_width", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_line_ironing", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_ironing_speed", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_side_scrape", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_side_scrape_face", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_side_scrape_length", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_side_scrape_height", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_side_scrape_speed", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_side_scrape_wall_gap", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_side_scrape_point_spacing", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_side_scrape_along_length", "multimaterial_settings_prime_tower");
         optgroup->append_single_option_line("wipe_tower_wall_type", "multimaterial_settings_prime_tower#wall-type");
         optgroup->append_single_option_line("wipe_tower_cone_angle", "multimaterial_settings_prime_tower#stabilization-cone-apex-angle");
         optgroup->append_single_option_line("wipe_tower_extra_rib_length", "multimaterial_settings_prime_tower#extra-rib-length");
@@ -3434,6 +3469,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("standby_temperature_delta", "multimaterial_settings_ooze_prevention#temperature-variation");
         optgroup->append_single_option_line("preheat_time", "multimaterial_settings_ooze_prevention#preheat-time");
         optgroup->append_single_option_line("preheat_steps", "multimaterial_settings_ooze_prevention#preheat-steps");
+        optgroup->append_single_option_line("delta_temperature", "multimaterial_settings_ooze_prevention#delta-temperature");
 
         optgroup = page->new_optgroup(L("Flush options"), L"param_flush");
         optgroup->append_single_option_line("flush_into_infill", "multimaterial_settings_flush_options#flush-into-objects-infill");
@@ -4808,6 +4844,7 @@ void TabFilament::build()
         optgroup->append_single_option_line("filament_cost", "material_basic_information#price");
         //BBS
         optgroup->append_single_option_line("temperature_vitrification", "material_basic_information#softening-temperature");
+        optgroup->append_single_option_line("fins_extrude_safe_temp");
         optgroup->append_single_option_line("idle_temperature", "material_basic_information#idle-temperature");
         Line line = { L("Recommended nozzle temperature"), L("Recommended nozzle temperature range of this filament. 0 means not set") };
         line.append_option(optgroup->get_option("nozzle_temperature_range_low", 0));
@@ -5079,6 +5116,7 @@ void TabFilament::build()
         optgroup->append_single_option_line("filament_tower_ironing_area", "material_multimaterial#multimaterial-wipe-tower-parameters");
         optgroup->append_single_option_line("filament_tower_interface_purge_volume", "material_multimaterial#multimaterial-wipe-tower-parameters");
         optgroup->append_single_option_line("filament_tower_interface_print_temp", "material_multimaterial#multimaterial-wipe-tower-parameters");
+        optgroup->append_single_option_line("filament_idle_travel_cooling_enabled", "material_multimaterial#multimaterial-wipe-tower-parameters");
 
         // Orca: the Type 1 prime tower takes its prime volume from each filament, not from the process.
         optgroup = page->new_optgroup(L("Prime volume"), "param_tower");
@@ -5331,6 +5369,10 @@ void TabFilament::toggle_options()
             std::any_of(max_nozzle_counts->values.begin(), max_nozzle_counts->values.end(),
                         [](int v) { return v > 1 && v != ConfigOptionIntsNullable::nil_value(); });
         toggle_line("filament_prime_volume", type1_tower, -1, _L("Select wipe tower Type 1 in the printer settings to use this setting."));
+        // Only the prime tower of a printer that changes hotends from a rack (H3C) cools an idle nozzle by travel.
+        const bool handle_hotend_as_extruder = printer_cfg.has("handle_hotend_as_extruder") && printer_cfg.opt_bool("handle_hotend_as_extruder");
+        toggle_line("filament_idle_travel_cooling_enabled", handle_hotend_as_extruder, -1,
+                    _L("Only printers that change hotends from a rack use this setting."));
         toggle_line("filament_prime_volume_nc", type1_tower && has_multiple_nozzle, -1,
                     _L("Select wipe tower Type 1 on a printer whose extruder holds more than one nozzle to use this setting."));
         for (auto el : {"filament_loading_speed_start", "filament_loading_speed",
@@ -6192,6 +6234,7 @@ if (is_marlin_flavor)
         optgroup->append_single_option_line("machine_load_filament_time", "printer_multimaterial_advanced#filament-load-time");
         optgroup->append_single_option_line("machine_unload_filament_time", "printer_multimaterial_advanced#filament-unload-time");
         optgroup->append_single_option_line("machine_tool_change_time", "printer_multimaterial_advanced#tool-change-time");
+        optgroup->append_single_option_line("tool_change_temprature_wait");
 
         // IDEX/IQEX (IMEX) parallel printing configuration
         optgroup = page->new_optgroup(L("IDEX/IQEX Configuration"), L"param_advanced");
@@ -6527,7 +6570,7 @@ void TabPrinter::on_preset_loaded()
             }
         }
         if (use_default_nozzle_volume_type) {
-            m_preset_bundle->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values = current_printer.config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type")->values;
+            m_preset_bundle->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values = get_default_nozzle_volume_types_per_extruder(current_printer.config);
         }
 
         // Changing printer model drops any Filament Track Switch context from the previous
@@ -8834,6 +8877,11 @@ wxSizer* TabPrinter::create_bed_shape_widget(wxWindow* parent)
                 const std::string& custom_model = dlg.get_custom_model();
                 if (!shape.empty())
                 {
+                    // Name the printer asset packs the bed files come from before the change
+                    // propagates, so the manifest and the missing-plugin notices see them.
+                    m_config->set_key_value("bed_custom_texture", new ConfigOptionString(custom_texture));
+                    m_config->set_key_value("bed_custom_model", new ConfigOptionString(custom_model));
+                    update_printer_asset_plugins(*m_config);
                     load_key_value("printable_area", shape);
                     load_key_value("bed_custom_texture", custom_texture);
                     load_key_value("bed_custom_model", custom_model);

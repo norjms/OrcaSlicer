@@ -616,14 +616,14 @@ void MenuFactory::append_menu_item_set_visible(wxMenu* menu)
 void MenuFactory::append_menu_item_delete(wxMenu* menu)
 {
 #ifdef __WINDOWS__
-    append_menu_item(menu, wxID_ANY, _L("Delete") + "\t" + _L_CONTEXT("Del", "Keyboard Shortcut"), _L("Delete the selected object"),
-        [](wxCommandEvent&) { plater()->remove_selected(); }, "menu_delete", nullptr,
-        []() { return plater()->can_delete(); }, m_parent);
+    const std::string icon = "menu_delete";
 #else
-    append_menu_item(menu, wxID_ANY, _L("Delete") + "\t" + _L_CONTEXT("Backspace", "Keyboard Shortcut"), _L("Delete the selected object"),
-        [](wxCommandEvent&) { plater()->remove_selected(); }, "", nullptr,
-        []() { return plater()->can_delete(); }, m_parent);
+    const std::string icon;
 #endif
+    wxMenuItem* item = append_menu_item(menu, wxID_ANY, _L("Delete"), _L("Delete the selected object"),
+        [](wxCommandEvent&) { plater()->remove_selected(); }, icon, nullptr,
+        []() { return plater()->can_delete(); }, m_parent);
+    show_shortcut_key(m_parent, item, Shortcut::DeleteSelected);
 }
 
 wxMenu* MenuFactory::append_submenu_add_generic(wxMenu* menu, ModelVolumeType type) {
@@ -1749,6 +1749,9 @@ void MenuFactory::create_default_menu()
         [](wxCommandEvent&) { plater()->add_file(); }, "menu_add_part", &m_default_menu,
         []() {return wxGetApp().plater()->can_add_model(); }, m_parent);
 
+    // Right clicking empty space clears the selection, so Copy would never be usable here.
+    append_menu_items_copy_paste(&m_default_menu, false);
+
     m_default_menu.AppendSeparator();
 
     append_menu_check_item(&m_default_menu, wxID_ANY, _L("Show Labels"), "",
@@ -1791,6 +1794,8 @@ void MenuFactory::create_object_menu()
 
 void MenuFactory::create_extra_object_menu()
 {
+    // Object Copy / Paste
+    append_menu_items_copy_paste(&m_object_menu);
     // Object Clone
     append_menu_item_clone(&m_object_menu);
 
@@ -2002,6 +2007,29 @@ void MenuFactory::create_filament_action_menu(bool init, int active_filament_men
     }
     append_submenu(menu, sub_menu, wxID_ANY, _L("Merge with"), "", "",
         [filaments_cnt]() { return filaments_cnt > 1; }, m_parent);
+
+    // Multi nozzle diameter: the nozzle size this filament prints with, when mixed nozzle sizes are on.
+    if (active_filament_menu_id >= 0 && wxGetApp().preset_bundle->multi_nozzle_diameter_mode()) {
+        wxMenu      *size_menu = new wxMenu();
+        const size_t filament  = size_t(active_filament_menu_id);
+        const double current   = wxGetApp().preset_bundle->filament_nozzle_diameter(filament);
+        const double primary   = primary_nozzle_diameter(wxGetApp().preset_bundle->printers.get_edited_preset().config);
+        auto add_size = [size_menu, filament, current](double size, const wxString &label) {
+            wxMenuItem *item = size_menu->AppendRadioItem(wxID_ANY, label);
+            item->Check(std::abs(current - size) < EPSILON);
+            size_menu->Bind(wxEVT_MENU, [filament, size](wxCommandEvent &) {
+                wxGetApp().preset_bundle->set_filament_nozzle_diameter(filament, size);
+                plater()->sidebar().on_multi_nozzle_settings_changed();
+            }, item->GetId());
+        };
+        add_size(0., wxString::Format(_L("Printer nozzle (%s mm)"), wxString::FromDouble(primary, 1)));
+        // The sizes this filament has presets for on this printer, limited to a synced printer's rack.
+        std::vector<double> sizes = wxGetApp().preset_bundle->filament_nozzle_size_options(filament);
+        for (double size : sizes)
+            add_size(size, wxString::Format("%s mm", wxString::FromDouble(size, 1)));
+        append_submenu(menu, size_menu, wxID_ANY, _L("Nozzle size"), _L("Nozzle size this filament prints with"), "",
+            []() { return true; }, m_parent);
+    }
 
     // Decompose a target colour into a printable mix of the loaded filaments. Placed before the
     append_menu_item(
@@ -2475,6 +2503,20 @@ void MenuFactory::append_menu_item_clone(wxMenu* menu)
     show_shortcut_key(m_parent, item, Shortcut::CloneSelected);
 }
 
+void MenuFactory::append_menu_items_copy_paste(wxMenu* menu, bool with_copy)
+{
+    if (with_copy) {
+        wxMenuItem* copy = append_menu_item(menu, wxID_ANY, _L("Copy"), _L("Copy selection to clipboard"),
+            [](wxCommandEvent&) { plater()->copy_selection_to_clipboard(); }, "", nullptr,
+            []() { return plater()->can_copy_to_clipboard(); }, m_parent);
+        show_shortcut_key(m_parent, copy, Shortcut::Copy);
+    }
+    wxMenuItem* paste = append_menu_item(menu, wxID_ANY, _L("Paste"), _L("Paste clipboard"),
+        [](wxCommandEvent&) { plater()->paste_from_clipboard(); }, "", nullptr,
+        []() { return plater()->can_paste_from_clipboard(); }, m_parent);
+    show_shortcut_key(m_parent, paste, Shortcut::Paste);
+}
+
 void MenuFactory::append_menu_item_simplify(wxMenu* menu)
 {
     wxMenuItem* menu_item = append_menu_item(menu, wxID_ANY, _L("Simplify Model"), "",
@@ -2876,7 +2918,7 @@ void MenuFactory::update_object_menu()
 
 void MenuFactory::update_default_menu()
 {
-    for (auto& name : { _L("Add Primitive") , _L("Add Handy models"), _L("Show Labels") }) {
+    for (auto& name : { _L("Add Primitive") , _L("Add Handy models"), _L("Paste"), _L("Show Labels") }) {
         const auto menu_item_id = m_default_menu.FindItem(name);
         if (menu_item_id != wxNOT_FOUND)
             m_default_menu.Destroy(menu_item_id);
