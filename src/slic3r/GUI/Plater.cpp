@@ -6722,6 +6722,88 @@ void Sidebar::load_ams_list(MachineObject* obj)
     p->combo_printer->update();
 }
 
+// For printers whose agent reports each toolhead's nozzle (the Snapmaker U1 does): offer to switch
+// to the system preset whose nozzle sizes match the printer, and set each extruder's flow type
+// (Standard or High Flow) to the nozzle installed, where the preset offers that variant.
+static void sync_toolhead_nozzles_from_agent(wxWindow* parent, Plater* plater, NetworkAgent* agent)
+{
+    if (agent == nullptr || plater == nullptr)
+        return;
+    const std::vector<PrinterToolheadNozzle> nozzles = agent->get_toolhead_nozzles();
+    if (nozzles.empty())
+        return;
+    PresetBundle* bundle  = wxGetApp().preset_bundle;
+    const Preset& edited  = bundle->printers.get_edited_preset();
+    const auto*   current = edited.config.option<ConfigOptionFloats>("nozzle_diameter");
+    if (current == nullptr || current->values.size() != nozzles.size()) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": printer reports " << nozzles.size()
+                                << " toolheads, preset has a different count, nozzles not synced";
+        return;
+    }
+    auto same_size = [](double a, double b) { return std::fabs(a - b) < 0.001; };
+
+    // Nozzle sizes: only when the printer reported every toolhead and one differs from the preset.
+    const bool all_known = std::all_of(nozzles.begin(), nozzles.end(), [](const PrinterToolheadNozzle& n) { return n.diameter > 0.; });
+    bool       differs   = false;
+    for (size_t i = 0; i < nozzles.size(); ++i)
+        if (nozzles[i].diameter > 0. && !same_size(current->values[i], nozzles[i].diameter))
+            differs = true;
+    if (all_known && differs) {
+        wxString sizes;
+        for (size_t i = 0; i < nozzles.size(); ++i)
+            sizes += wxString::Format("%sT%d %s mm", i == 0 ? "" : ", ", int(i), from_u8(get_diameter_string(float(nozzles[i].diameter))));
+        const std::string model = edited.config.opt_string("printer_model");
+        std::string       match;
+        for (const Preset& preset : bundle->printers) {
+            if (!preset.is_system || !preset.is_visible || preset.config.opt_string("printer_model") != model)
+                continue;
+            const auto* sizes_of = preset.config.option<ConfigOptionFloats>("nozzle_diameter");
+            if (sizes_of == nullptr || sizes_of->values.size() != nozzles.size())
+                continue;
+            bool equal = true;
+            for (size_t i = 0; i < nozzles.size() && equal; ++i)
+                equal = same_size(sizes_of->values[i], nozzles[i].diameter);
+            if (equal) {
+                match = preset.name;
+                break;
+            }
+        }
+        if (!match.empty()) {
+            MessageDialog dlg(parent,
+                              wxString::Format(_L("The printer reports these nozzles: %s.\nThe selected printer preset is set up for other nozzle sizes. Switch to \"%s\"?"),
+                                               sizes, from_u8(match)),
+                              _L("Sync printer information"), wxICON_QUESTION | wxYES | wxNO);
+            if (dlg.ShowModal() == wxID_YES)
+                plater->update_objects_position_when_select_preset([match]() {
+                    wxGetApp().get_tab(Preset::TYPE_PRINTER)->select_preset(match);
+                });
+        } else {
+            MessageDialog dlg(parent,
+                              wxString::Format(_L("The printer reports these nozzles: %s.\nNo printer preset for this model matches them, so the nozzle sizes were left as they are."),
+                                               sizes),
+                              _L("Sync printer information"), wxICON_WARNING | wxOK);
+            dlg.ShowModal();
+        }
+    }
+
+    // Flow types, on the preset now selected.
+    auto* printer_tab = dynamic_cast<TabPrinter*>(wxGetApp().get_tab(Preset::TYPE_PRINTER));
+    auto* volumes     = bundle->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
+    if (printer_tab == nullptr || volumes == nullptr)
+        return;
+    const auto* variants = bundle->printers.get_edited_preset().config.option<ConfigOptionStrings>("extruder_variant_list");
+    for (size_t i = 0; i < nozzles.size() && i < volumes->values.size(); ++i) {
+        if (nozzles[i].high_flow < 0)
+            continue;
+        const NozzleVolumeType wanted = nozzles[i].high_flow == 1 ? nvtHighFlow : nvtStandard;
+        if (variants != nullptr && i < variants->values.size() &&
+            variants->values[i].find(wanted == nvtHighFlow ? "High Flow" : "Standard") == std::string::npos)
+            continue; // the preset has no such variant for this extruder
+        if (volumes->values[i] != int(wanted))
+            printer_tab->set_extruder_volume_type(int(i), wanted);
+    }
+}
+
 std::optional<Ops::Refusal> Sidebar::sync_ams_list(bool is_from_big_sync_btn)
 {
     wxBusyCursor cursor;
@@ -6776,6 +6858,8 @@ std::optional<Ops::Refusal> Sidebar::sync_ams_list(bool is_from_big_sync_btn)
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "check error: sync_result.is_same_printer value is false";
         return std::nullopt;
     }
+    // Nozzle sizes and flow types first, so filaments are matched against the right preset.
+    sync_toolhead_nozzles_from_agent(this, p->plater, devices != nullptr ? devices->get_agent() : nullptr);
     Ops::AmsSyncChoice choice;
     choice.direct_sync        = sync_result.direct_sync;
     choice.sync_maps          = sync_result.sync_maps;

@@ -36,6 +36,8 @@ public:
     // The toolheads read by the last successful filament sync, with nozzle diameter and flow type.
     std::vector<SnapmakerU1Slot> last_slots() const;
 
+    std::vector<PrinterToolheadNozzle> get_toolhead_nozzles() const override;
+
 private:
     std::vector<SnapmakerU1Slot> m_last_slots;
 };

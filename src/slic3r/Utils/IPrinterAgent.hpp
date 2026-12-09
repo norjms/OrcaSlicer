@@ -34,6 +34,15 @@ struct AgentInfo {
     std::string description; ///< Brief description of the agent's capabilities, e.g. "Orca printer agent"
 };
 
+/**
+ * PrinterToolheadNozzle - The nozzle a printer reports for one toolhead.
+ */
+struct PrinterToolheadNozzle
+{
+    double diameter  = 0.; ///< Nozzle diameter in mm, 0 when the printer does not say
+    int    high_flow = -1; ///< 1 for a high flow nozzle, 0 for standard, -1 when the printer does not say
+};
+
 struct PrinterConnectionParams
 {
     std::string dev_id;
@@ -453,6 +462,13 @@ public:
      * (Overwriting) rather than match filaments to slots by colour (Mapping).
      */
     virtual bool sends_filament_slot_map() const { return true; }
+
+    /**
+     * The nozzle installed in each toolhead, index 0 being T0, as read by the last filament sync.
+     * Empty when the agent does not know. Filament sync uses it to bring the printer preset's
+     * nozzle sizes and flow types in line with the printer.
+     */
+    virtual std::vector<PrinterToolheadNozzle> get_toolhead_nozzles() const { return {}; }
 
     /**
      * Get the camera stream mode for this agent. This value can be deterministic and derived at
