@@ -6815,6 +6815,7 @@ std::optional<Ops::Refusal> Sidebar::sync_ams_list(bool is_from_big_sync_btn)
     if (std::optional<Ops::Refusal> refusal = Ops::ams_sync_refusal(Ops::ams_sync_state(), std::nullopt)) {
         // The warning that says why, with its way to the Device page. With no printer there is none.
         const std::string code = refusal->code;
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": sync refused, " << code;
         if (code == "no_filament_system")
             p->plater->pop_warning_and_go_to_device_page(from_u8(obj->get_dev_name()), Plater::PrinterWarningType::NO_FILAMENT_SYSTEM,
                                                          _L("Sync printer information"));
