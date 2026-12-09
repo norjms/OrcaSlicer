@@ -1167,7 +1167,8 @@ TEST_CASE("Moonraker reconnects a saved printer with its own model while another
     machine.printer_type = saved_model.model_id;
     machine.printer_agent_id = MOONRAKER_PRINTER_AGENT_ID;
     const std::string scenario = GENERATE("Saved model id", "Saved model name", "Unknown saved model",
-                                          "Stale saved model", "Unsaved connection", "Missing app config",
+                                          "Stale saved model", "Stale saved model, preset elsewhere",
+                                          "Saved model, preset connected here", "Unsaved connection", "Missing app config",
                                           "Another agent");
     CAPTURE(scenario);
     bool saved_identity = true;
@@ -1179,10 +1180,22 @@ TEST_CASE("Moonraker reconnects a saved printer with its own model while another
         saved_model.model_id = machine.printer_type;
         saved_model.name = machine.printer_type;
     }
-    // Another build saved a type no vendor model knows (a U1 saved as "797581801"); the selected
-    // preset decides, or the printer reads as another model and filament sync refuses it.
+    // Another build saved a type no vendor model knows (a U1 saved as "797581801"). When the
+    // selected preset is connected to this printer it decides, or the printer reads as another
+    // model and filament sync refuses it. Connected elsewhere, the saved type stays.
     if (scenario == "Stale saved model") {
         machine.printer_type = "797581801";
+        bundle.printers.get_edited_preset().config.set_key_value("print_host", new ConfigOptionString(machine.dev_id));
+        saved_identity = false;
+    }
+    if (scenario == "Stale saved model, preset elsewhere") {
+        machine.printer_type = "797581801";
+        saved_model.model_id = machine.printer_type;
+        saved_model.name = machine.printer_type;
+        bundle.printers.get_edited_preset().config.set_key_value("print_host", new ConfigOptionString("192.0.2.99:7125"));
+    }
+    if (scenario == "Saved model, preset connected here") {
+        bundle.printers.get_edited_preset().config.set_key_value("print_host", new ConfigOptionString("http://" + machine.dev_id));
         saved_identity = false;
     }
     if (scenario == "Unsaved connection")
