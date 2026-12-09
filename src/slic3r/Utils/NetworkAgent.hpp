@@ -193,6 +193,7 @@ public:
     bool requires_upload_check() const;
     bool needs_status_pull_before_ready() const;
     bool sends_filament_slot_map() const;
+    std::vector<PrinterToolheadNozzle> get_toolhead_nozzles() const;
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull);
     std::vector<MachineTopology::MaterialUnit> material_units() const;
     CameraStreamMode get_camera_stream_mode() const;
