@@ -1608,7 +1608,7 @@ void GCodeProcessor::run_post_process()
                             const int real_tool = tool_number < m_physical_extruder_map.size() ? m_physical_extruder_map[tool_number] : tool_number;
                             std::string comment = "preheat T" + std::to_string(real_tool) +
                                                 " time: " + std::to_string((int) std::round(time_diffs[0])) + "s";
-                            return GCodeWriter::set_temperature(temperature, this->m_flavor, false, real_tool, comment);
+                            return GCodeWriter::set_temperature(temperature + m_delta_temperature, this->m_flavor, false, real_tool, comment);
                         }
                     },
                     // line replacer
@@ -3183,6 +3183,7 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
     m_is_XL_printer = is_XL_printer(config);
     m_preheat_time = config.preheat_time;
     m_preheat_steps = config.preheat_steps;
+    m_delta_temperature = config.delta_temperature;
     // sanity check
     if(m_preheat_steps < 1)
         m_preheat_steps = 1;
@@ -3882,6 +3883,7 @@ void GCodeProcessor::reset()
     m_g29_time_added = false;
     m_preheat_time = 0.f;
     m_preheat_steps = 1;
+    m_delta_temperature = 0;
 }
 
 static inline const char* skip_whitespaces(const char *begin, const char *end) {
