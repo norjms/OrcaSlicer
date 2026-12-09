@@ -299,6 +299,8 @@ struct SurfaceFillParams
 	float role_speed = 0;
 	// Its volumetric alternative, used with enable_volumetric_speeds.
 	FloatOrPercent role_volumetric_flow;
+	// Orca: the flow ratio the G-code applies to the effective extrusion role, taken from the region the fill is assigned to.
+	double role_flow_ratio = 1.;
 
     // Params for lattice infill angles
     float lateral_lattice_angle_1 = 0.f;
@@ -358,6 +360,7 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL(role_speed);
 		RETURN_COMPARE_NON_EQUAL(role_volumetric_flow.value);
 		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, role_volumetric_flow.percent);
+		RETURN_COMPARE_NON_EQUAL(role_flow_ratio);
         RETURN_COMPARE_NON_EQUAL(lateral_lattice_angle_1);
 		RETURN_COMPARE_NON_EQUAL(lateral_lattice_angle_2);
 		RETURN_COMPARE_NON_EQUAL(symmetric_infill_y_axis);
@@ -396,6 +399,7 @@ struct SurfaceFillParams
 				this->extrusion_role          == rhs.extrusion_role          &&
 				this->role_speed              == rhs.role_speed              &&
 				this->role_volumetric_flow    == rhs.role_volumetric_flow    &&
+				this->role_flow_ratio         == rhs.role_flow_ratio         &&
                 this->lateral_lattice_angle_1 == rhs.lateral_lattice_angle_1 &&
 				this->lateral_lattice_angle_2 == rhs.lateral_lattice_angle_2 &&
 				this->infill_lock_depth       == rhs.infill_lock_depth       &&
@@ -1078,12 +1082,27 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 // Calculate the actual flow we'll be using for this infill.
 		        params.bridge = is_bridge || Fill::use_bridge_flow(params.pattern);
                 const bool is_thick_bridge = surface.is_bridge() && (surface.is_internal_bridge() ? object_config.thick_internal_bridges : object_config.thick_bridges);
-				params.flow   = params.bridge ?
-					//Orca: enable thick bridge based on config
-					layerm.bridging_flow(extrusion_role, is_thick_bridge) :
-					layerm.flow(extrusion_role, (surface.thickness == -1) ? layer.height : surface.thickness);
+                const double surface_height = (surface.thickness == -1) ? layer.height : surface.thickness;
+                if (!params.bridge) {
+                    params.flow = layerm.flow(extrusion_role, surface_height);
+                } else {
+                    //Orca: enable thick bridge based on config
+                    const bool merged_span = is_bridge && surface_height > layer.height + EPSILON;
+                    Flow       thick_flow;
+                    if (is_thick_bridge)
+                        thick_flow = layerm.bridging_flow(extrusion_role, true);
+                    if (is_thick_bridge && (!merged_span || double(thick_flow.height()) + EPSILON >= surface_height))
+                        params.flow = thick_flow;
+                    else if (merged_span)
+                        // Multi nozzle diameter: this bridge is the only extrusion filling a merged band, so it is
+                        // extruded at the band's height. A thin bridging flow would leave the rest of the span empty.
+                        params.flow = layerm.flow(extrusion_role, surface_height).with_flow_ratio(region_config.bridge_flow);
+                    else
+                        params.flow = layerm.bridging_flow(extrusion_role, false);
+                }
 
 				params.role_speed = 0;
+				params.role_flow_ratio = 1.;
                 const size_t role_extruder_id = layer.get_extruder_id(params.extruder);
                 if (params.extrusion_role == erBridgeInfill) {
                     params.role_speed = region_config.bridge_speed.get_at(role_extruder_id);
@@ -1094,6 +1113,9 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 } else if (params.extrusion_role == erInternalInfill) {
                     params.role_speed = region_config.sparse_infill_speed.get_at(role_extruder_id);
                     params.role_volumetric_flow = region_config.sparse_infill_volumetric_flow.get_at(role_extruder_id);
+                    // Orca: a modifier's sparse infill flow ratio is lost if its fill merges with another region's.
+                    if (object_config.set_other_flow_ratios)
+                        params.role_flow_ratio = region_config.sparse_infill_flow_ratio;
                 } else if (params.extrusion_role == erTopSolidInfill) {
                     params.role_speed = region_config.top_surface_speed.get_at(role_extruder_id);
                     params.role_volumetric_flow = region_config.top_surface_volumetric_flow.get_at(role_extruder_id);
@@ -1807,6 +1829,11 @@ void Layer::make_ironing()
                 ironing_params.inset = (!config.filament_ironing_inset.is_nil(extruder_idx)
 					? config.filament_ironing_inset.get_at(extruder_idx)
 					: config.ironing_inset);
+                // Multi nozzle diameter: without a filament value the inset follows the ironing nozzle's size.
+                if (config.filament_ironing_inset.is_nil(extruder_idx) &&
+                    multi_nozzle_diameter_mode_enabled(this->object()->print()->full_print_config()))
+                    ironing_params.inset = multi_nozzle_ironing_inset(
+                        nozzle_diameter_for_filament(this->object()->print()->config(), ironing_params.extruder, false), ironing_params.inset);
 				ironing_params.height = default_layer_height * 0.01 * (!config.filament_ironing_flow.is_nil(extruder_idx)
 					? config.filament_ironing_flow.get_at(extruder_idx)
 					: config.ironing_flow);

@@ -1,4 +1,5 @@
 #include "Layer.hpp"
+#include "AdaptiveLayerMerge.hpp"
 #include "ClipperUtils.hpp"
 #include "Polygon.hpp"
 #include "Point.hpp"
@@ -42,6 +43,22 @@ Layer::~Layer()
 }
 
 // Test whether whether there are any slices assigned to this layer.
+bool Layer::is_first_printed_layer() const
+{
+    if (m_id == 0)
+        return std::abs(this->bottom_z()) < EPSILON;
+    const PrintObject *object = this->object();
+    if (object == nullptr)
+        return false;
+    // Support layers have their own numbering, they never follow merged object layers.
+    if (m_id >= object->layer_count() || object->get_layer(int(m_id)) != this || std::abs(object->get_layer(0)->bottom_z()) >= EPSILON)
+        return false;
+    for (size_t i = 0; i < m_id; ++ i)
+        if (! object->get_layer(int(i))->is_adaptive_merged_out())
+            return false;
+    return true;
+}
+
 bool Layer::empty() const
 {
 	for (const LayerRegion *layerm : m_regions)
@@ -174,9 +191,18 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 		&& config.small_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.small_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
 		&& config.small_support_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.small_support_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
         && config.gap_infill_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.gap_infill_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        // Overhang walls print at the bridge speed, and partly overhanging walls at the overhang speeds.
+        && config.bridge_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.bridge_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.enable_overhang_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.enable_overhang_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.overhang_1_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.overhang_1_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.overhang_2_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.overhang_2_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.overhang_3_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.overhang_3_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.overhang_4_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.overhang_4_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.slowdown_for_curled_perimeters.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.slowdown_for_curled_perimeters.get_at(print.get_extruder_id(config.outer_wall_filament_id))
 		&& config.inner_wall_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.inner_wall_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id))
 		&& config.outer_wall_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.outer_wall_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id))
 		&& config.gap_infill_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.gap_infill_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+		&& config.bridge_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.bridge_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id))
         && config.filter_out_gap_fill.value == other_config.filter_out_gap_fill.value
 		&& config.detect_overhang_wall                   == other_config.detect_overhang_wall
 		&& config.unsupported_wall_last                  == other_config.unsupported_wall_last
@@ -398,8 +424,13 @@ void Layer::make_perimeters()
     // keep track of regions whose perimeters we have already generated
     std::vector<unsigned char> done(m_regions.size(), false);
 
-    for (LayerRegionPtrs::iterator layerm = m_regions.begin(); layerm != m_regions.end(); ++ layerm)
-    	if ((*layerm)->slices.empty()) {
+    for (LayerRegionPtrs::iterator layerm = m_regions.begin(); layerm != m_regions.end(); ++ layerm) {
+        // Multi nozzle diameter: the first band is extruded on its group top from the layer 0 contour,
+        // even when this layer holds nothing of the region.
+        const bool has_first_band_source = std::any_of(
+            (*layerm)->adaptive_merge_patches.begin(), (*layerm)->adaptive_merge_patches.end(),
+            [](const AdaptiveMergePatch &patch) { return patch.group_top && patch.bottom_idx == 0 && !patch.area().empty(); });
+    	if ((*layerm)->slices.empty() && !has_first_band_source) {
  			(*layerm)->perimeters.clear();
  			(*layerm)->fills.clear();
  			(*layerm)->thin_fills.clear();
@@ -411,11 +442,19 @@ void Layer::make_perimeters()
 	        done[region_id] = true;
 	        const PrintRegion &this_region = (*layerm)->region();
 
+	        // Multi nozzle diameter adaptive layer height: a region inside a band is extruded on the group top
+	        // only, at the height of the whole band. The layers below it are dropped, not merged into it. Such a
+	        // region gets a perimeter pass of its own, as a shared pass could only honor one merge plan.
+	        if (!(*layerm)->adaptive_merge_patches.empty()) {
+	            this->make_adaptive_merged_perimeters(**layerm, region_id);
+	            continue;
+	        }
+
 	        // find compatible regions
 	        LayerRegionPtrs layerms;
 	        layerms.push_back(*layerm);
 	        for (LayerRegionPtrs::const_iterator it = layerm + 1; it != m_regions.end(); ++it)
-	            if (! (*it)->slices.empty()) {
+	            if (! (*it)->slices.empty() && (*it)->adaptive_merge_patches.empty()) {
 		            LayerRegion* other_layerm = *it;
 		            const PrintRegion &other_region = other_layerm->region();
                     // Per-part gradient tags a region with its owning ModelVolume; merging two
@@ -521,7 +560,89 @@ void Layer::make_perimeters()
 	            }
 	        }
 	    }
+    }
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id() << " - Done";
+}
+
+// Multi nozzle diameter adaptive layer height, ported from BambuStudio. A region inside a band is extruded on
+// the group top only, at the height of the whole band; the layers below it extrude nothing.
+void Layer::make_adaptive_merged_perimeters(LayerRegion &layerm, size_t region_id)
+{
+    layerm.perimeters.clear();
+    layerm.fills.clear();
+    layerm.thin_fills.clear();
+    layerm.fill_surfaces.surfaces.clear();
+    layerm.fill_no_overlap_expolygons.clear();
+
+    const auto group_top_patch = std::find_if(layerm.adaptive_merge_patches.begin(), layerm.adaptive_merge_patches.end(),
+                                              [](const AdaptiveMergePatch &patch) { return patch.group_top; });
+    if (group_top_patch == layerm.adaptive_merge_patches.end()) {
+        // Swallowed by the group top, so nothing is extruded here. The fill surfaces still pass through shell
+        // discovery, otherwise a solid layer inside the band disappears before combine_adaptive_infill() can
+        // promote it.
+        layerm.make_perimeters(layerm.slices, {&layerm}, &layerm.fill_surfaces, &layerm.fill_no_overlap_expolygons,
+                               0., true, nullptr, nullptr, true);
+        layerm.fill_expolygons = to_expolygons(layerm.fill_surfaces.surfaces);
+        return;
+    }
+
+    // All local boundary pieces share this fixed group top, so their ceiling is identical. The next physical
+    // layer may be swallowed by another band: build the footprint that band will really extrude, so top-only
+    // walls see the real ceiling.
+    ExPolygons        upper_slices_storage;
+    const ExPolygons *upper_slices = nullptr;
+    const size_t      top_idx      = group_top_patch->top_idx;
+    if (top_idx + 1 < this->object()->layer_count()) {
+        const Layer *upper_layer = this->object()->get_layer(int(top_idx + 1));
+        Polygons     upper_footprint;
+        for (const LayerRegion *upper_region : upper_layer->regions()) {
+            if (upper_region->adaptive_merge_patches.empty())
+                polygons_append(upper_footprint, to_polygons(upper_region->slices.surfaces));
+            else
+                for (const AdaptiveMergePatch &upper_patch : upper_region->adaptive_merge_patches)
+                    polygons_append(upper_footprint, to_polygons(upper_patch.area()));
+        }
+        upper_slices_storage = union_ex(upper_footprint);
+        upper_slices         = &upper_slices_storage;
+    }
+
+    bool generated = false;
+    for (const AdaptiveMergePatch &patch : layerm.adaptive_merge_patches) {
+        if (!patch.group_top || patch.area().empty())
+            continue;
+
+        SurfaceCollection        core_slices;
+        const SurfaceCollection &patch_source = patch.bottom_idx == 0 ? this->object()->get_layer(0)->get_region(int(region_id))->slices :
+                                                                        layerm.slices;
+        for (const Surface &s : patch_source.surfaces)
+            for (ExPolygon &e : intersection_ex(ExPolygons{s.expolygon}, patch.area()))
+                core_slices.surfaces.emplace_back(s, std::move(e));
+        if (core_slices.surfaces.empty())
+            continue;
+
+        // Each local piece rests immediately above its own obstruction. A suppressed orphan there is sliced but
+        // not extruded, so the walls over it overhang.
+        const ExPolygons *lower_slices = nullptr;
+        ExPolygons        lower_storage;
+        if (patch.bottom_idx > 0) {
+            const Layer     *lower   = this->object()->get_layer(int(patch.bottom_idx - 1));
+            const ExPolygons dropped = adaptive_suppressed_orphan_area(*lower);
+            if (dropped.empty())
+                lower_slices = &lower->lslices;
+            else {
+                lower_storage = diff_ex(lower->lslices, dropped);
+                lower_slices  = &lower_storage;
+            }
+        }
+        layerm.make_perimeters(core_slices, {&layerm}, &layerm.fill_surfaces, &layerm.fill_no_overlap_expolygons, patch.merged_height,
+                               !generated, lower_slices, upper_slices, false, patch.bottom_idx == 0);
+        generated = true;
+    }
+    if (!generated) {
+        layerm.perimeters.clear();
+        layerm.thin_fills.clear();
+    }
+    layerm.fill_expolygons = to_expolygons(layerm.fill_surfaces.surfaces);
 }
 
 void Layer::export_region_slices_to_svg(const char *path) const

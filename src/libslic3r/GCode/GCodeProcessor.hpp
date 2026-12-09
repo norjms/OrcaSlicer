@@ -112,6 +112,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::map<size_t, double>                            total_volumes_per_extruder;
         //BBS: the flush amount of every filament
         std::map<size_t, double>                            flush_per_filament;
+        // Per-filament load / unload time in seconds (Bambu Studio writes them into slice_info).
+        std::map<size_t, double>                            load_time_per_filament;
+        std::map<size_t, double>                            unload_time_per_filament;
         std::map<ExtrusionRole, std::pair<double, double>>  used_filaments_per_role;
 
         std::array<Mode, static_cast<size_t>(ETimeMode::Count)> modes;
@@ -142,6 +145,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             support_volumes_per_extruder.clear();
             total_volumes_per_extruder.clear();
             flush_per_filament.clear();
+            load_time_per_filament.clear();
+            unload_time_per_filament.clear();
             used_filaments_per_role.clear();
             total_filament_changes = 0;
             total_flush_filament_changes = 0;
@@ -696,6 +701,19 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             void reset();
         };
 
+        // Klipper SAVE_GCODE_STATE: what RESTORE_GCODE_STATE puts back.
+        struct KlipperGCodeState
+        {
+            AxisCoords origin;                     // G92 offsets, mm
+            std::array<bool, 3> axis_origin_known;
+            AxisCoords position;                   // mm, used by RESTORE_GCODE_STATE MOVE=1
+            std::array<bool, 3> axis_position_known;
+            float e_position;                      // E in G-code coordinates at save time, mm
+            EPositioningType global_positioning_type;
+            EPositioningType e_local_positioning_type;
+            float feedrate;                        // mm/s
+        };
+
         struct CpColor
         {
             unsigned char counter;
@@ -1013,6 +1031,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 bool has_filament_switcher_,
                 const std::vector<int>& pre_cooling_temp_,
                 const std::vector<double>& cooling_rate_,
+                const std::vector<double>& cooling_rate_on_rack_,
                 const std::vector<double>& heating_rate_,
                 const std::vector<std::pair<unsigned int, unsigned int>>& skippable_blocks_,
                 const std::vector<int>& extruder_max_nozzle_count_,
@@ -1035,6 +1054,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 has_filament_switcher(has_filament_switcher_),
                 filament_pre_cooling_temps(pre_cooling_temp_),
                 cooling_rate(cooling_rate_),
+                cooling_rate_on_rack(cooling_rate_on_rack_),
                 heating_rate(heating_rate_),
                 skippable_blocks(skippable_blocks_),
                 extruder_max_nozzle_count(extruder_max_nozzle_count_),
@@ -1059,7 +1079,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             const float inject_time_threshold;
             const bool handle_hotend_as_extruder;
             const bool has_filament_switcher;
-            const std::vector<double>& cooling_rate;
+            const std::vector<double>& cooling_rate;          // right after extruding (hotend still on the toolhead)
+            const std::vector<double>& cooling_rate_on_rack;  // once the hotend is completely free (parked on the rack)
             const std::vector<double>& heating_rate;
             const std::vector<int>& filament_pre_cooling_temps; // target cooling temp during post extrusion
             const std::vector<std::pair<unsigned int, unsigned int>>& skippable_blocks;
@@ -1258,6 +1279,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         bool m_processing_homing_move { false };
         ExclusionVolumePathChecker m_exclusion_volume_path_checker;
         CachedPosition m_cached_position;
+        // Klipper SAVE_GCODE_STATE states by NAME.
+        std::unordered_map<std::string, KlipperGCodeState> m_klipper_gcode_states;
         bool m_wiping;
         bool m_flushing; // mark a section with real flush
         bool m_virtual_flushing; // mark a section with virtual flush, only for statistics
@@ -1284,6 +1307,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<std::string> m_filament_types;
         std::vector<double> m_nozzle_diameter;
         std::vector<double> m_hotend_cooling_rate{ 2.f };
+        std::vector<double> m_hotend_cooling_rate_on_rack{ 2.f }; // resolved: nil entries take hotend_cooling_rate
         std::vector<double> m_hotend_heating_rate{ 2.f };
         std::vector<int> m_filament_pre_cooling_temp{ 0 };
         std::vector<double> m_filament_preheat_temperature_delta;
@@ -1393,6 +1417,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         bool m_single_extruder_multi_material;
         float m_preheat_time;
         int m_preheat_steps;
+        int m_delta_temperature{0};
         bool m_disable_m73;
         std::string m_printer_model;
 
@@ -1647,6 +1672,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Klipper SET_VELOCITY_LIMIT
         void process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& line);
+
+        // Klipper SAVE_GCODE_STATE / RESTORE_GCODE_STATE
+        void process_SAVE_GCODE_STATE(const GCodeReader::GCodeLine& line);
+        void process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& line);
 
         // Set extrude factor override percentage
         void process_M221(const GCodeReader::GCodeLine& line);

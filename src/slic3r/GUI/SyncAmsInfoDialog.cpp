@@ -77,6 +77,7 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Print.hpp"
 #include "slic3r/GUI/DeviceManager.hpp"
+#include "slic3r/Utils/NetworkAgent.hpp"
 #include "slic3r/GUI/Jobs/SendJob.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Widgets/ComboBox.hpp"
@@ -317,6 +318,15 @@ bool SyncAmsInfoDialog::is_dirty_filament() {
     return false;
 }
 
+// Whether the connected printer is told which slot each filament uses when a print starts.
+// Without that, filament N prints on tool N-1, and only Overwriting keeps the list in that order.
+static bool connected_printer_takes_slot_map()
+{
+    DeviceManager* devices = wxGetApp().getDeviceManager();
+    NetworkAgent*  agent   = devices != nullptr ? devices->get_agent() : nullptr;
+    return agent == nullptr || agent->sends_filament_slot_map();
+}
+
 bool SyncAmsInfoDialog::is_need_show()
 {
     //init begin
@@ -328,8 +338,11 @@ bool SyncAmsInfoDialog::is_need_show()
     if (m_is_empty_project && !is_dirty_filament()) {
         return false;
     }
-    auto mode = PageType::ptColorMap;
+    const bool keep_slot_order = !connected_printer_takes_slot_map();
+    auto mode = keep_slot_order ? PageType::ptOverride : PageType::ptColorMap;
     if (m_colormap_btn) {
+        // Mapping matches filaments to slots by colour and would print them on the wrong tools.
+        m_colormap_btn->Show(!keep_slot_order);
         m_pages->ChangeSelection(0);
         update_panel_status(mode);
         update_when_change_map_mode(mode);
@@ -1586,6 +1599,8 @@ bool SyncAmsInfoDialog::is_nozzle_type_match(DevExtderSystem data, wxString &err
                 used_extruders_flow[used_extruders[i]] = L("Standard");
             } else if (nozzle_volume_type == NozzleVolumeType::nvtTPUHighFlow) {
                 used_extruders_flow[used_extruders[i]] = L("TPU High Flow");
+            } else if (nozzle_volume_type == NozzleVolumeType::nvtTPU285) {
+                used_extruders_flow[used_extruders[i]] = L("TPU285");
             } else if (nozzle_volume_type == NozzleVolumeType::nvtE3DHighFlow) {
                 used_extruders_flow[used_extruders[i]] = L("E3D High Flow");
             } else {
