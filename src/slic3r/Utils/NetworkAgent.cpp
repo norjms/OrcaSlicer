@@ -1079,6 +1079,13 @@ FilamentSyncMode NetworkAgent::get_filament_sync_mode() const
     return FilamentSyncMode::none;
 }
 
+std::vector<PrinterToolheadNozzle> NetworkAgent::get_toolhead_nozzles() const
+{
+    if (m_printer_agent)
+        return m_printer_agent->get_toolhead_nozzles();
+    return {};
+}
+
 bool NetworkAgent::sends_filament_slot_map() const
 {
     if (m_printer_agent)

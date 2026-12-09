@@ -5,6 +5,7 @@
 #include "IPrinterAgent.hpp"
 #include "NetworkAgentFactory.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/LocalesUtils.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 
 #include "nlohmann/json.hpp"
@@ -379,6 +380,30 @@ std::vector<SnapmakerU1Slot> SnapmakerPrinterAgent::last_slots() const
 {
     std::lock_guard<std::recursive_mutex> lock(state_mutex);
     return m_last_slots;
+}
+
+std::vector<PrinterToolheadNozzle> SnapmakerPrinterAgent::get_toolhead_nozzles() const
+{
+    const std::vector<SnapmakerU1Slot> slots = last_slots();
+    int count = 0;
+    for (const SnapmakerU1Slot& slot : slots)
+        count = std::max(count, slot.index + 1);
+    std::vector<PrinterToolheadNozzle> nozzles(size_t(std::max(count, 0)));
+    for (const SnapmakerU1Slot& slot : slots) {
+        if (slot.index < 0 || slot.nozzle_diameter.empty())
+            continue;
+        PrinterToolheadNozzle& nozzle = nozzles[size_t(slot.index)];
+        nozzle.diameter = string_to_double_decimal_point(slot.nozzle_diameter);
+        // The parser falls back to "standard" when the firmware gives no flow type, so the flow type
+        // is only trusted when the extruder object reported the nozzle as well.
+        if (slot.flow_type == "high_flow")
+            nozzle.high_flow = 1;
+        else if (slot.flow_type == "standard")
+            nozzle.high_flow = 0;
+    }
+    if (std::none_of(nozzles.begin(), nozzles.end(), [](const PrinterToolheadNozzle& n) { return n.diameter > 0.; }))
+        nozzles.clear();
+    return nozzles;
 }
 
 } // namespace Slic3r
