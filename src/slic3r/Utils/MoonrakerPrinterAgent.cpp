@@ -1352,6 +1352,21 @@ void MoonrakerPrinterAgent::init_device_model(const std::string& dev_id, const A
     if (saved == machines.end() || saved->second.printer_agent_id != get_agent_info().id)
         return;
 
+    // The selected preset is connected to this printer, so it says what the printer is, even when
+    // an older build saved another type for it, such as "797581801" for a U1. Adopting that type
+    // made the printer read as another model, and filament sync then refused it without a word.
+    const auto& config = preset.config;
+    const std::string host = config.has("print_host") ? config.opt_string("print_host") : std::string();
+    const std::string port = config.has("printhost_port") ? config.opt_string("printhost_port") : std::string();
+    if (!host.empty() && MachineObject::dev_id_from_address(host, port) == dev_id) {
+        if (saved->second.printer_type != device_info.model_id)
+            BOOST_LOG_TRIVIAL(warning) << "MoonrakerPrinterAgent::init_device_model: saved printer type '"
+                                       << saved->second.printer_type << "' for " << dev_id
+                                       << " differs from the connected preset's '" << device_info.model_id
+                                       << "', using the preset's";
+        return;
+    }
+
     const auto& printer_type = saved->second.printer_type;
     device_info.model_id = printer_type;
     device_info.model_name = printer_type;
