@@ -128,7 +128,7 @@ bool vendor_matches(const std::string& tag_vendor, const std::string& profile_ve
         return false;
     return contains_word_ci(tag_vendor, profile_vendor) || contains_word_ci(profile_vendor, tag_vendor);
 }
-// Rank the visible, compatible base presets of one filament type by colour distance, preferring a
+// Rank the compatible base presets of one filament type by colour distance, preferring a
 // name that carries the spool's sub type. Candidates are limited to vendor_filter, which nothing
 // matches when it is empty; tag_vendor is the tag's own vendor field, which a legacy tag uses to
 // name the variant.
@@ -143,7 +143,10 @@ std::string closest_preset_by_colour(const PresetCollection& filaments, const st
     for (const auto& p : filaments.get_presets()) {
         // Only a base preset can be loaded: sync_ams_list() resolves a filament_id to the first
         // base preset carrying it, so a derived copy never loads and could outrank its parent.
-        if (p.is_visible && p.is_compatible && filaments.get_preset_base(p) == &p && !p.filament_id.empty() &&
+        // A system preset counts even when it is not ticked in the filament list: the printer
+        // reports what is loaded, and sync_ams_list() loads it all the same. Without that a
+        // Generic PETG spool fell through to the first visible PETG preset of any brand.
+        if ((p.is_visible || p.is_system) && p.is_compatible && filaments.get_preset_base(p) == &p && !p.filament_id.empty() &&
             vendor_matches(vendor_filter, p.config.opt_string("filament_vendor", 0u)) &&
             p.config.opt_string("filament_type", 0u) == filament_type) {
             // A profile that specifies no colour, or one that cannot be parsed, is unranked: it

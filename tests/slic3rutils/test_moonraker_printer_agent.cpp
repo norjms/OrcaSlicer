@@ -1167,7 +1167,8 @@ TEST_CASE("Moonraker reconnects a saved printer with its own model while another
     machine.printer_type = saved_model.model_id;
     machine.printer_agent_id = MOONRAKER_PRINTER_AGENT_ID;
     const std::string scenario = GENERATE("Saved model id", "Saved model name", "Unknown saved model",
-                                          "Unsaved connection", "Missing app config", "Another agent");
+                                          "Stale saved model", "Unsaved connection", "Missing app config",
+                                          "Another agent");
     CAPTURE(scenario);
     bool saved_identity = true;
     bool has_config = true;
@@ -1177,6 +1178,12 @@ TEST_CASE("Moonraker reconnects a saved printer with its own model while another
         machine.printer_type = "custom-model";
         saved_model.model_id = machine.printer_type;
         saved_model.name = machine.printer_type;
+    }
+    // Another build saved a type no vendor model knows (a U1 saved as "797581801"); the selected
+    // preset decides, or the printer reads as another model and filament sync refuses it.
+    if (scenario == "Stale saved model") {
+        machine.printer_type = "797581801";
+        saved_identity = false;
     }
     if (scenario == "Unsaved connection")
         saved_identity = false;

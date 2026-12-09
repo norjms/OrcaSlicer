@@ -1353,15 +1353,20 @@ void MoonrakerPrinterAgent::init_device_model(const std::string& dev_id, const A
         return;
 
     const auto& printer_type = saved->second.printer_type;
-    device_info.model_id = printer_type;
-    device_info.model_name = printer_type;
     for (const auto& vendor : preset_bundle.vendors)
         for (const auto& model : vendor.second.models)
             if (!printer_type.empty() && (model.model_id == printer_type || model.name == printer_type)) {
                 device_info.model_name = model.name;
-                if (!model.model_id.empty()) device_info.model_id = model.model_id;
+                device_info.model_id   = model.model_id.empty() ? printer_type : model.model_id;
                 return;
             }
+
+    // A saved type that no vendor model knows, such as "797581801" written for a U1 by another
+    // build, would make the printer read as some other model, and filament sync and sending then
+    // refuse it without a word. Keep the edited preset's identity, as for a new connection.
+    BOOST_LOG_TRIVIAL(warning) << "MoonrakerPrinterAgent::init_device_model: saved printer type '" << printer_type
+                               << "' for " << dev_id << " matches no printer model, using the selected preset's '"
+                               << device_info.model_id << "'";
 }
 
 bool MoonrakerPrinterAgent::get_json(const std::string&           url,

@@ -30,6 +30,7 @@ struct FilamentSpec
     const char *vendor;
     const char *colour;        // "#RRGGBB", as a profile stores it
     const char *inherits = ""; // non-empty makes this a derived user preset
+    bool        visible  = true; // false: not ticked in the filament list
 };
 
 // Load the specs into the collection, then stamp the fields the matcher reads. Done in a second
@@ -53,7 +54,7 @@ void populate(PresetCollection &filaments, const std::vector<FilamentSpec> &spec
         it->filament_id   = spec->filament_id;
         it->is_system     = std::string(spec->inherits).empty();
         it->is_default    = false;
-        it->is_visible    = true;
+        it->is_visible    = spec->visible;
         it->is_compatible = true;
     }
 }
@@ -299,6 +300,27 @@ TEST_CASE("A derived user preset never wins the match", "[Snapmaker]")
         {"Snapmaker PLA Basic copy", "PLA-COPY",  "PLA", "Snapmaker", "#102030", "Snapmaker PLA Basic"},
     };
     CHECK(match(with_copy, "Snapmaker", "PLA", "", "102030FF") == "PLA-BASIC");
+}
+
+// Orca: the printer reports what is loaded, so a system preset that is not ticked in the filament
+// list still matches. Without it a Generic PETG spool fell through to the first visible PETG preset
+// of any brand, and a Snapmaker Matte spool to Generic PLA.
+TEST_CASE("A system preset matches even when hidden", "[Snapmaker]")
+{
+    const std::vector<FilamentSpec> hidden{
+        {"Generic PETG HF @U1", "PETG-GENERIC", "PETG", "Generic",   "#FFFFFF", "", false},
+        {"Generic PLA @U1",     "PLA-GENERIC",  "PLA",  "Generic",   "#FFFFFF"},
+        {"Snapmaker PLA Matte", "PLA-MATTE",    "PLA",  "Snapmaker", "#F0A0B0", "", false},
+    };
+    CHECK(match(hidden, "Generic", "PETG", "", "1E88E5FF") == "PETG-GENERIC");
+    CHECK(match(hidden, "Snapmaker", "PLA", "Matte", "000000FF") == "PLA-MATTE");
+
+    // A user's own preset that is not ticked still stays out.
+    const std::vector<FilamentSpec> hidden_copy{
+        {"Generic PETG HF @U1",  "PETG-GENERIC", "PETG", "Generic", "#FFFFFF"},
+        {"Generic PETG HF copy", "PETG-COPY",    "PETG", "Generic", "#1E88E5", "Generic PETG HF @U1", false},
+    };
+    CHECK(match(hidden_copy, "Generic", "PETG", "", "1E88E5FF") == "PETG-GENERIC");
 }
 
 // Orca: only CF and GF are material types; every other sub type is a finish or a brand name, and a
