@@ -120,6 +120,8 @@ set(lisbslic3r_sources
     ContourZ.cpp
     CustomGCode.cpp
     CustomGCode.hpp
+    CutBounded.cpp
+    CutBounded.hpp
     CutUtils.cpp
     CutUtils.hpp
     EdgeGrid.cpp
