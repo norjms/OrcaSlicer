@@ -26,11 +26,30 @@
 #include <sstream>
 #include <ostream>
 #include <utility>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 
 using json = nlohmann::json;
 
 namespace Slic3r {
 namespace GUI {
+
+namespace {
+// Child processes (the web views' WebKit processes, the browser) must not inherit the server's sockets:
+// an inherited listening socket keeps the port open after the server stops, with nobody accepting on it.
+template<class Socket> void set_close_on_exec(Socket& sock)
+{
+#ifndef _WIN32
+    const int fd = sock.native_handle();
+    const int flags = ::fcntl(fd, F_GETFD);
+    if (flags >= 0)
+        ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+#else
+    (void) sock;
+#endif
+}
+} // namespace
 
 std::string url_get_param(const std::string& url, const std::string& key)
 {
@@ -64,7 +83,9 @@ void session::read_first_line()
 {
     auto self(shared_from_this());
 
-    async_read_until(socket, buff, '\r', [this, self](const boost::beast::error_code& e, std::size_t s) {
+    // Wait for the whole "\r\n": with '\r' alone, a read that ends between the two leaves the '\n' at the
+    // start of the next line, and a blank line that ends the headers then never reads as empty.
+    async_read_until(socket, buff, "\r\n", [this, self](const boost::beast::error_code& e, std::size_t s) {
         if (!e) {
             std::string  line, ignore;
             std::istream stream{&buff};
@@ -92,7 +113,7 @@ void session::read_next_line()
 {
     auto self(shared_from_this());
 
-    async_read_until(socket, buff, '\r', [this, self](const boost::beast::error_code& e, std::size_t s) {
+    async_read_until(socket, buff, "\r\n", [this, self](const boost::beast::error_code& e, std::size_t s) {
         if (!e) {
             std::string  line, ignore;
             std::istream stream{&buff};
@@ -139,6 +160,7 @@ void HttpServer::IOServer::do_accept()
         }
 
         if (!ec) {
+            set_close_on_exec(socket);
             const auto ss = std::make_shared<session>(*this, std::move(socket));
             start(ss);
         }
@@ -183,6 +205,7 @@ void HttpServer::start()
     BOOST_LOG_TRIVIAL(info) << "start_http_service...";
     server_             = std::make_unique<IOServer>(*this);
     IOServer* io_server = server_.get();
+    set_close_on_exec(io_server->acceptor);
     start_http_server   = true;
     m_http_server_thread = create_thread([io_server] {
         set_current_thread_name("http_server");
