@@ -1699,8 +1699,9 @@ TEST_CASE("Unprintable limits keep each filament at least one extruder", "[ToolO
 }
 
 namespace {
-// A one-tool printer with a nine-position hotend rack whose profile puts a TPU285 hotend at position 7, as the H3C,
-// printing PLA in the given colours. A change between two of them flushes 100 mm3.
+// A one-tool printer with a nine-position hotend rack whose profile defaults put a TPU285 hotend at position 7, as the
+// H3C's do, printing PLA in the given colours. Hotends can be added, removed and moved, so a test of a synced rack sets
+// the positions the printer reported. A change between two of them flushes 100 mm3.
 DynamicPrintConfig nozzle_rack_config(const std::vector<std::string> &colours, const std::string &type = "PLA")
 {
     const size_t n = colours.size();
@@ -1797,7 +1798,7 @@ TEST_CASE("Convenience-mode grouping on a nozzle rack matches the nearest colour
 TEST_CASE("Convenience-mode grouping on a nozzle rack puts an unmatched filament on a free Standard position", "[ToolOrdering][MultiNozzle]")
 {
     // Only the red spool matches; green has no loaded match and goes to the first free hotend that prints 1.75 mm
-    // filament, never the TPU285 hotend at position 7.
+    // filament, never the TPU285 hotend, which the profile defaults put at position 7 here.
     Model model;
     model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
     Print print;
@@ -1900,5 +1901,58 @@ TEST_CASE("Slicing on a nozzle rack in convenience mode prints each filament on 
     for (int filament = 0; filament < 5; ++filament) {
         INFO("Filament " << filament + 1);
         CHECK(result->get_nozzle_id(filament) == expected[size_t(filament)]);
+    }
+}
+
+TEST_CASE("Convenience-mode grouping on a synced rack follows a TPU285 hotend moved to another position", "[ToolOrdering][MultiNozzle]")
+{
+    // Hotends can be added, removed and moved. The printer reports the TPU285 hotend at position 2 and a Standard one at
+    // position 7, where the profile defaults put the TPU285. The 2.85 mm TPU goes to position 2, wherever that hotend
+    // sits, and no 1.75 mm filament ever goes there, matched or not.
+    DynamicPrintConfig config = nozzle_rack_config({"#FF0000", "#FFFFFF", "#00FF00", "#0000FF"});
+    config.option<ConfigOptionStrings>("filament_type", true)->values     = {"PLA", "TPU", "PLA", "PLA"};
+    config.option<ConfigOptionFloats>("filament_diameter", true)->values = {1.75, 2.85, 1.75, 1.75};
+    config.option<ConfigOptionInts>("extruder_nozzle_count", true)->values = {9};
+    config.option<ConfigOptionEnumsGeneric>("extruder_nozzle_volume_type", true)->values = {
+        nvtStandard, nvtStandard, nvtTPU285, nvtStandard, nvtStandard, nvtStandard, nvtStandard, nvtStandard, nvtStandard};
+    config.option<ConfigOptionFloats>("extruder_nozzle_diameter", true)->values = {0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4};
+    config.option<ConfigOptionInts>("extruder_nozzle_slot", true)->values = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+
+    SECTION("the TPU spool is ready on the moved hotend")
+    {
+        Model model;
+        model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
+        Print print;
+        print.set_machine(Machine::from_bambu_flag(true));
+        // Red PLA on lane 0, the TPU on position 2's external spool, and blue PLA on lane 7.
+        print.set_nozzle_loaded_filament_info({loaded_at(0, "#FF0000"), loaded_at(2, "#FFFFFF", "TPU"), loaded_at(7, "#0000FF")});
+        print.apply(model, config);
+
+        auto result = ToolOrdering::get_recommended_filament_maps(every_layer_prints(4), &print, FilamentMapMode::fmmAutoForMatch, {}, {});
+
+        CHECK(result.get_nozzle_id(0) == 0);
+        CHECK(result.get_nozzle_id(1) == 2);
+        CHECK(result.get_nozzle_id(3) == 7);
+        // Green has no loaded match: any free 1.75 mm hotend, never the TPU285 one.
+        CHECK(result.get_nozzle_id(2) >= 0);
+        CHECK(result.get_nozzle_id(2) != 2);
+    }
+
+    SECTION("nothing is reported ready")
+    {
+        Model model;
+        model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
+        Print print;
+        print.set_machine(Machine::from_bambu_flag(true));
+        print.apply(model, config);
+
+        auto result = ToolOrdering::get_recommended_filament_maps(every_layer_prints(4), &print, FilamentMapMode::fmmAutoForMatch, {}, {});
+
+        CHECK(result.get_nozzle_id(1) == 2);
+        for (int filament : {0, 2, 3}) {
+            INFO("Filament " << filament);
+            CHECK(result.get_nozzle_id(filament) >= 0);
+            CHECK(result.get_nozzle_id(filament) != 2);
+        }
     }
 }
