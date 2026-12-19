@@ -1,4 +1,5 @@
 #include "PrintConfig.hpp"
+#include "MultiNozzleUtils.hpp"
 #include "CommonDefs.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
@@ -12711,6 +12712,23 @@ int DynamicPrintConfig::get_extruder_nozzle_volume_count(int extruder_count, std
             for (auto& iter : extruder_nozzle_counts[i])
                 nozzle_volume_types[i].push_back(iter.first);
         }
+    }
+
+    // A one-tool nozzle rack takes one slot per volume type of the hotends at its rack positions, the same list the
+    // topology and the filament grouping read, so a reported Standard-only count cannot drop the TPU285 hotend.
+    const auto *opt_volume_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(this->option("nozzle_volume_type"));
+    if (extruder_count == 1 && is_single_ext_multi_nozzle(*this) && opt_volume_type != nullptr && !opt_volume_type->values.empty() &&
+        NozzleVolumeType(opt_volume_type->get_at(0)) == nvtHybrid) {
+        PrintConfig print_config;
+        print_config.apply(*this, true);
+        std::set<NozzleVolumeType> held;
+        for (const MultiNozzleUtils::RackPosition &position : MultiNozzleUtils::rack_positions(print_config, *this))
+            if (position.installed && position.volume_type != nvtHybrid)
+                held.insert(position.volume_type);
+        if (held.empty())
+            held.insert(nvtStandard);
+        nozzle_volume_types[0].assign(held.begin(), held.end());
+        return int(held.size());
     }
 
     // Orca: a Hybrid extruder takes one slot per volume type it holds. Until a printer reports its

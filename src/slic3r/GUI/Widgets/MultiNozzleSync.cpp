@@ -296,7 +296,27 @@ void seedExtruderNozzleStats(PresetBundle *preset_bundle)
         NozzleVolumeType type = nvtStandard;
         if (nozzle_volume_type && eid < (int) nozzle_volume_type->values.size())
             type = NozzleVolumeType(nozzle_volume_type->values[eid]);
-        // A fresh seed has no per-type breakdown to draw on, so a Hybrid extruder starts as all-Standard.
+        // A Hybrid one-tool nozzle rack counts the hotends at its rack positions, the same list the slicer groups
+        // filaments on: the rack the project last saved, else the profile's per-position defaults.
+        if (type == nvtHybrid && extruder_count == 1) {
+            const DynamicPrintConfig full_config = preset_bundle->full_config();
+            if (is_single_ext_multi_nozzle(full_config)) {
+                PrintConfig print_config;
+                print_config.apply(full_config, true);
+                std::map<NozzleVolumeType, int> counts;
+                for (const MultiNozzleUtils::RackPosition &position : MultiNozzleUtils::rack_positions(print_config, full_config))
+                    if (position.installed && position.volume_type != nvtHybrid)
+                        ++counts[position.volume_type];
+                bool first = true;
+                for (const auto &[volume_type, count] : counts) {
+                    setExtruderNozzleCount(preset_bundle, eid, volume_type, count, first);
+                    first = false;
+                }
+                if (!counts.empty())
+                    continue;
+            }
+        }
+        // Otherwise a fresh seed has no per-type breakdown to draw on, so a Hybrid extruder starts as all-Standard.
         if (type == nvtHybrid)
             type = nvtStandard;
         int count = 1;

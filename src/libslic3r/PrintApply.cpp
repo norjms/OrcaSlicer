@@ -1702,13 +1702,18 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // Grab the lock for the Print / PrintObject milestones.
 	std::scoped_lock<std::mutex> lock(this->state_mutex());
 
-    // The device-owned AMS inventory, filament switcher state and reported capabilities feed filament
-    // grouping, so a change to any of them invalidates the grouping steps.
+    // The device-owned AMS inventory, the filaments loaded at each rack position, filament switcher state and reported
+    // capabilities feed filament grouping, so a change to any of them invalidates the grouping steps.
     bool device_state_changed = std::find(full_config_diff.begin(), full_config_diff.end(), "has_filament_switcher") != full_config_diff.end();
     if (m_extruder_filament_info_pending) {
         device_state_changed |= FilamentGroupUtils::machine_filaments_changed(m_extruder_filament_info, m_pending_extruder_filament_info);
         m_extruder_filament_info = std::move(m_pending_extruder_filament_info);
         m_extruder_filament_info_pending = false;
+    }
+    if (m_nozzle_loaded_filament_info_pending) {
+        device_state_changed |= !(m_nozzle_loaded_filament_info == m_pending_nozzle_loaded_filament_info);
+        m_nozzle_loaded_filament_info = std::move(m_pending_nozzle_loaded_filament_info);
+        m_nozzle_loaded_filament_info_pending = false;
     }
     if (m_reported_capabilities_pending) {
         if (!(m_reported_capabilities == m_pending_reported_capabilities)) {
@@ -1784,7 +1789,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // The GUI sets has_filament_switcher in the project config, which the static PrintConfig lacks.
     const auto *switcher = m_full_print_config.option<ConfigOptionBool>("has_filament_switcher");
     auto topology = std::make_shared<const MachineTopology>(
-        describe_topology(m_config, switcher != nullptr && switcher->value, m_reported_capabilities ? &*m_reported_capabilities : nullptr));
+        describe_topology(m_config, switcher != nullptr && switcher->value, m_reported_capabilities ? &*m_reported_capabilities : nullptr,
+                          &m_full_print_config));
     if (!(*topology == *this->topology()))
         std::atomic_store(&m_topology, std::shared_ptr<const MachineTopology>(std::move(topology)));
 

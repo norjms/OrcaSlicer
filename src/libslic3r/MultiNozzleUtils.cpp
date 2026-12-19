@@ -94,6 +94,41 @@ std::vector<NozzleInfo> build_nozzle_list_from_extruder_nozzles(const PrintConfi
     return ret;
 }
 
+std::vector<RackPosition> rack_positions(const PrintConfig &print_config, const ConfigBase &defaults)
+{
+    std::vector<RackPosition> ret;
+    if (!is_single_ext_multi_nozzle(print_config))
+        return ret;
+    const int    count    = print_config.extruder_max_nozzle_count.values.front();
+    const double diameter = print_config.nozzle_diameter.values.front();
+
+    // A position the report leaves out takes the profile's default type, like a position with no report at all.
+    const std::vector<NozzleVolumeType> default_types = get_default_nozzle_volume_slots(defaults, 0);
+    const auto default_type = [&default_types](size_t position) {
+        return position < default_types.size() ? default_types[position] : nvtStandard;
+    };
+
+    const std::vector<NozzleInfo> reported = build_nozzle_list_from_extruder_nozzles(print_config);
+    ret.resize(std::max(size_t(count), reported.size()));
+    for (size_t position = 0; position < ret.size(); ++position) {
+        RackPosition &slot = ret[position];
+        if (reported.empty()) {
+            slot.diameter    = diameter;
+            slot.volume_type = default_type(position);
+            slot.installed   = true;
+        } else if (position < reported.size()) {
+            slot.diameter    = string_to_double_decimal_point(reported[position].diameter);
+            slot.volume_type = reported[position].volume_type;
+            slot.installed   = reported[position].installed;
+        } else {
+            slot.diameter    = diameter;
+            slot.volume_type = default_type(position);
+            slot.installed   = false;
+        }
+    }
+    return ret;
+}
+
 std::vector<double> missing_rack_nozzle_diameters(const PrintConfig &print_config, const std::vector<unsigned int> &filament_ids)
 {
     std::vector<double> missing;

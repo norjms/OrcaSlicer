@@ -1733,12 +1733,24 @@ static FilamentGroupContext build_filament_group_context(
     else
         context.group_info.filament_volume_map = std::vector<int>(filament_nums, (int)(NozzleVolumeType::nvtHybrid));
 
-    // Prefer the per-slot rack (type and diameter per physical slot) when a project or printer sync
-    // provided it; otherwise the per-type groups above.
-    {
-        std::vector<MultiNozzleUtils::NozzleInfo> per_slot = MultiNozzleUtils::build_nozzle_list_from_extruder_nozzles(print_config);
-        context.nozzle_info.nozzle_list = per_slot.empty() ? build_nozzle_list(nozzle_groups) : std::move(per_slot);
+    // A one-tool nozzle rack lists the nozzle at each rack position, from the topology, so a nozzle's group_id is its
+    // rack position. Other printers list the per-type groups above.
+    if (topology.has_one_tool_rack()) {
+        for (const MachineTopology::Nozzle& nozzle : topology.nozzles) {
+            if (nozzle.position < 0)
+                continue;
+            MultiNozzleUtils::NozzleInfo info;
+            info.diameter    = format_diameter_to_str(nozzle.diameter);
+            info.volume_type = nozzle.flow_type;
+            info.extruder_id = nozzle.tool;
+            info.group_id    = nozzle.position;
+            info.installed   = nozzle.installed;
+            context.nozzle_info.nozzle_list.emplace_back(std::move(info));
+        }
+    } else {
+        context.nozzle_info.nozzle_list = build_nozzle_list(nozzle_groups);
     }
+    context.machine_info.nozzle_loaded_filaments = print->get_nozzle_loaded_filament_info();
 
     // Multi nozzle diameter mode keeps every nozzle and restricts each filament to its chosen
     // diameter in the solver. With the mode off only nozzles of the printer's diameter are usable.
@@ -1954,6 +1966,9 @@ MultiNozzleUtils::LayeredNozzleGroupResult ToolOrdering::get_recommended_filamen
             auto manual_filament_map = print_config.filament_map.values;
             std::transform(manual_filament_map.begin(), manual_filament_map.end(), manual_filament_map.begin(), [](int v) { return v - 1; });
             ret = calc_filament_group_for_manual_multi_nozzle(manual_filament_map, context);
+        } else if (has_multiple_nozzle && mode == FilamentMapMode::fmmAutoForMatch && print->topology()->has_one_tool_rack()) {
+            // Each filament goes to the rack position whose loaded filament matches it.
+            ret = calc_filament_group_for_nozzle_match(context);
         } else if (has_multiple_nozzle && mode == FilamentMapMode::fmmAutoForMatch) {
             ret = calc_filament_group_for_match_multi_nozzle(context);
         } else {

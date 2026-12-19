@@ -289,6 +289,19 @@ std::vector<NozzleInfo> build_nozzle_list(std::vector<NozzleGroupInfo> info);
 // consistent (slot ids present, or a diameter for each of at least two nozzles), so printers without
 // per-slot data keep the per-type grouping. Ported from BambuStudio.
 std::vector<NozzleInfo> build_nozzle_list_from_extruder_nozzles(const PrintConfig &print_config);
+// One position of a one-tool nozzle rack and the hotend the slicer expects there.
+struct RackPosition
+{
+    double           diameter    = 0.4;
+    NozzleVolumeType volume_type = nvtStandard;
+    bool             installed   = true;
+};
+// The positions of a one-tool nozzle rack (handle_hotend_as_extruder, one tool, more than one nozzle), one entry
+// per position, so the index is the position. The rack the printer last reported, which the project keeps in the
+// per-slot keys above, comes first; without it every position holds a hotend of the printer profile's per-position
+// default type (default_nozzle_volume_type, read from `defaults`, which may be the same config). Empty for any other
+// printer.
+std::vector<RackPosition> rack_positions(const PrintConfig &print_config, const ConfigBase &defaults);
 // The nozzle sizes the given filaments (0-based) were set to that no installed hotend of the per-slot
 // rack has, smallest first. Empty when the config holds no per-slot rack.
 std::vector<double> missing_rack_nozzle_diameters(const PrintConfig &print_config, const std::vector<unsigned int> &filament_ids);

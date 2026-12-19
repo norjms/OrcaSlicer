@@ -1697,3 +1697,208 @@ TEST_CASE("Unprintable limits keep each filament at least one extruder", "[ToolO
     REQUIRE_FALSE(FilamentGroupUtils::collect_unprintable_limits(physical, geometric, 3, limits));
     REQUIRE(limits == std::vector<std::set<int>>{{5}, {5}, {}});
 }
+
+namespace {
+// A one-tool printer with a nine-position hotend rack whose profile puts a TPU285 hotend at position 7, as the H3C,
+// printing PLA in the given colours. A change between two of them flushes 100 mm3.
+DynamicPrintConfig nozzle_rack_config(const std::vector<std::string> &colours, const std::string &type = "PLA")
+{
+    const size_t n = colours.size();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.option<ConfigOptionFloats>("nozzle_diameter", true)->values = {0.4};
+    config.option<ConfigOptionBool>("handle_hotend_as_extruder", true)->value = true;
+    config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count", true)->values = {9};
+    config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type", true)->values = {
+        nvtStandard, nvtStandard, nvtStandard, nvtStandard, nvtStandard, nvtStandard, nvtStandard, nvtTPU285, nvtStandard};
+    config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true)->values = {nvtHybrid};
+    config.option<ConfigOptionEnumsGeneric>("extruder_type", true)->values = {etDirectDrive};
+    config.option<ConfigOptionStrings>("extruder_ams_count", true)->values = {"9#1"};
+    config.option<ConfigOptionFloat>("machine_load_filament_time", true)->value = 29.;
+    config.option<ConfigOptionFloat>("machine_unload_filament_time", true)->value = 29.;
+
+    config.option<ConfigOptionStrings>("filament_colour", true)->values = colours;
+    config.option<ConfigOptionStrings>("filament_type", true)->values = std::vector<std::string>(n, type);
+    config.option<ConfigOptionBools>("filament_is_support", true)->values = std::vector<unsigned char>(n, 0);
+    config.option<ConfigOptionFloats>("filament_diameter", true)->values = std::vector<double>(n, 1.75);
+    config.option<ConfigOptionInts>("filament_map", true)->values = std::vector<int>(n, 1);
+    std::vector<double> flush;
+    for (size_t from = 0; from < n; ++from)
+        for (size_t to = 0; to < n; ++to)
+            flush.push_back(from == to ? 0. : 100.);
+    config.option<ConfigOptionFloats>("flush_volumes_matrix", true)->values = flush;
+    config.option<ConfigOptionFloats>("flush_multiplier", true)->values = {1.};
+    return config;
+}
+
+// A filament the printer reports ready at a rack position, in the form Plater hands to
+// Print::set_nozzle_loaded_filament_info.
+FilamentGroupUtils::NozzleLoadedFilamentInfo loaded_at(int position, const std::string &colour, const std::string &type = "PLA",
+                                                       const std::string &filament_id = "")
+{
+    FilamentGroupUtils::NozzleLoadedFilamentInfo info;
+    info.nozzle_id   = position;
+    info.color       = FilamentGroupUtils::Color(colour);
+    info.type        = type;
+    info.is_support  = false;
+    info.filament_id = filament_id;
+    info.valid       = true;
+    return info;
+}
+
+std::vector<std::vector<unsigned int>> every_layer_prints(unsigned int filament_count)
+{
+    std::vector<unsigned int> all(filament_count);
+    std::iota(all.begin(), all.end(), 0u);
+    return {all, all, all};
+}
+} // namespace
+
+TEST_CASE("Convenience-mode grouping on a nozzle rack puts each filament on the position whose lane holds it", "[ToolOrdering][MultiNozzle]")
+{
+    // The five-colour Benchy: white, red, blue, black and grey, loaded on lanes 2, 3, 1, 6 and 5, and lane N feeds the
+    // hotend at position N.
+    const std::vector<std::string> colours = {"#FFFFFF", "#FF0000", "#0000FF", "#000000", "#808080"};
+    Model model;
+    model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.set_nozzle_loaded_filament_info({loaded_at(2, "#FFFFFF"), loaded_at(3, "#FF0000"), loaded_at(1, "#0000FF"),
+                                           loaded_at(6, "#000000"), loaded_at(5, "#808080")});
+    print.apply(model, nozzle_rack_config(colours));
+    REQUIRE(print.get_nozzle_loaded_filament_info().size() == 5);
+
+    auto result = ToolOrdering::get_recommended_filament_maps(every_layer_prints(5), &print, FilamentMapMode::fmmAutoForMatch, {}, {});
+
+    CHECK(result.get_nozzle_id(0) == 2);
+    CHECK(result.get_nozzle_id(1) == 3);
+    CHECK(result.get_nozzle_id(2) == 1);
+    CHECK(result.get_nozzle_id(3) == 6);
+    CHECK(result.get_nozzle_id(4) == 5);
+    for (int filament = 0; filament < 5; ++filament)
+        CHECK(result.get_extruder_id(filament) == 0);
+}
+
+TEST_CASE("Convenience-mode grouping on a nozzle rack matches the nearest colour of the same type", "[ToolOrdering][MultiNozzle]")
+{
+    // An off-white project filament goes to the white spool, and the PETG on position 4 draws no PLA.
+    Model model;
+    model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.set_nozzle_loaded_filament_info({loaded_at(4, "#F0F0F0", "PETG"), loaded_at(3, "#FAFAFA"), loaded_at(5, "#202020")});
+    print.apply(model, nozzle_rack_config({"#F5F5F5", "#101010"}));
+
+    auto result = ToolOrdering::get_recommended_filament_maps(every_layer_prints(2), &print, FilamentMapMode::fmmAutoForMatch, {}, {});
+
+    CHECK(result.get_nozzle_id(0) == 3);
+    CHECK(result.get_nozzle_id(1) == 5);
+}
+
+TEST_CASE("Convenience-mode grouping on a nozzle rack puts an unmatched filament on a free Standard position", "[ToolOrdering][MultiNozzle]")
+{
+    // Only the red spool matches; green has no loaded match and goes to the first free hotend that prints 1.75 mm
+    // filament, never the TPU285 hotend at position 7.
+    Model model;
+    model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.set_nozzle_loaded_filament_info({loaded_at(0, "#FF0000")});
+    print.apply(model, nozzle_rack_config({"#FF0000", "#00FF00"}));
+
+    auto result = ToolOrdering::get_recommended_filament_maps(every_layer_prints(2), &print, FilamentMapMode::fmmAutoForMatch, {}, {});
+
+    CHECK(result.get_nozzle_id(0) == 0);
+    CHECK(result.get_nozzle_id(1) == 1);
+}
+
+TEST_CASE("Convenience-mode grouping on a nozzle rack without loaded filaments still gives every filament a 1.75 mm hotend", "[ToolOrdering][MultiNozzle]")
+{
+    Model model;
+    model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.apply(model, nozzle_rack_config({"#FFFFFF", "#FF0000", "#0000FF"}));
+    REQUIRE(print.get_nozzle_loaded_filament_info().empty());
+
+    auto result = ToolOrdering::get_recommended_filament_maps(every_layer_prints(3), &print, FilamentMapMode::fmmAutoForMatch, {}, {});
+
+    for (int filament = 0; filament < 3; ++filament) {
+        INFO("Filament " << filament);
+        CHECK(result.get_nozzle_id(filament) >= 0);
+        CHECK(result.get_nozzle_id(filament) != 7);
+    }
+}
+
+TEST_CASE("Convenience-mode grouping on a synced rack puts each filament on its lane's hotend at the size picked for it", "[ToolOrdering][MultiNozzle]")
+{
+    // A synced rack with a 0.6 High Flow hotend at position 1. Black PETG on lane 0 and silver PETG on lane 1, with
+    // the silver filament sliced for 0.6, as in a multi nozzle diameter job.
+    DynamicPrintConfig config = nozzle_rack_config({"#000000", "#C0C0C0"}, "PETG");
+    config.option<ConfigOptionInts>("extruder_nozzle_count", true)->values = {9};
+    config.option<ConfigOptionEnumsGeneric>("extruder_nozzle_volume_type", true)->values = {
+        nvtStandard, nvtHighFlow, nvtStandard, nvtHighFlow, nvtStandard, nvtStandard, nvtStandard, nvtTPU285, nvtStandard};
+    config.option<ConfigOptionFloats>("extruder_nozzle_diameter", true)->values = {0.4, 0.6, 0.4, 0.6, 0.4, 0.4, 0.4, 0.4, 0.2};
+    config.option<ConfigOptionInts>("extruder_nozzle_slot", true)->values = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    config.option<ConfigOptionBool>("multi_nozzle_diameter_mode", true)->value = true;
+    config.option<ConfigOptionStrings>("filament_diameter_map", true)->values = {"0.4", "0.6"};
+    Model model;
+    model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.set_nozzle_loaded_filament_info({loaded_at(0, "#000000", "PETG"), loaded_at(1, "#C0C0C0", "PETG")});
+    print.apply(model, config);
+
+    auto result = ToolOrdering::get_recommended_filament_maps(every_layer_prints(2), &print, FilamentMapMode::fmmAutoForMatch, {}, {});
+
+    CHECK(result.get_nozzle_id(0) == 0);
+    CHECK(result.get_nozzle_id(1) == 1);
+}
+
+TEST_CASE("A nozzle rack's loaded filaments take effect at the next apply, and an unchanged list is no change", "[Print][MultiNozzle]")
+{
+    Model model;
+    model.add_object("cube", "", make_cube(20, 20, 20))->add_instance();
+    const DynamicPrintConfig config = nozzle_rack_config({"#FFFFFF", "#FF0000"});
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.set_nozzle_loaded_filament_info({loaded_at(2, "#FFFFFF")});
+    print.apply(model, config);
+
+    // The same list again is no change.
+    print.set_nozzle_loaded_filament_info({loaded_at(2, "#FFFFFF")});
+    CHECK(print.apply(model, config) != PrintBase::APPLY_STATUS_INVALIDATED);
+    // The setter only stashes the list, apply() installs it.
+    print.set_nozzle_loaded_filament_info({loaded_at(4, "#FFFFFF")});
+    CHECK(print.get_nozzle_loaded_filament_info().front().nozzle_id == 2);
+    print.apply(model, config);
+    CHECK(print.get_nozzle_loaded_filament_info().front().nozzle_id == 4);
+}
+
+TEST_CASE("Slicing on a nozzle rack in convenience mode prints each filament on the position whose lane holds it", "[Print][MultiNozzle]")
+{
+    // The five-colour Benchy's filaments, one cube each, with their spools on lanes 2, 3, 1, 6 and 5.
+    const std::vector<std::string> colours = {"#FFFFFF", "#FF0000", "#0000FF", "#000000", "#808080"};
+    DynamicPrintConfig config = nozzle_rack_config(colours);
+    config.set_deserialize_strict("filament_map_mode", "Auto For Match");
+    Model model;
+    for (int filament = 1; filament <= 5; ++filament) {
+        ModelObject *object = model.add_object("cube", "", make_cube(15, 15, 5));
+        object->add_instance()->set_offset(Vec3d(30. * filament, 100., 0.));
+        object->config.set("extruder", filament);
+    }
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.set_nozzle_loaded_filament_info({loaded_at(2, "#FFFFFF"), loaded_at(3, "#FF0000"), loaded_at(1, "#0000FF"),
+                                           loaded_at(6, "#000000"), loaded_at(5, "#808080")});
+    print.apply(model, config);
+    print.process();
+    REQUIRE(print.is_step_done(psWipeTower));
+
+    const auto result = print.get_layered_nozzle_group_result();
+    REQUIRE(result != nullptr);
+    const std::vector<int> expected = {2, 3, 1, 6, 5};
+    for (int filament = 0; filament < 5; ++filament) {
+        INFO("Filament " << filament + 1);
+        CHECK(result->get_nozzle_id(filament) == expected[size_t(filament)]);
+    }
+}

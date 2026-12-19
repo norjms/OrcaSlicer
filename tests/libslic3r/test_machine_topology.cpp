@@ -289,3 +289,91 @@ TEST_CASE("A lane-to-toolhead list such as 1,1,2,3,4 is one unit with a feed per
     CHECK(filament_map_assigns_tools(t, false, reported.takes_filament_mapping));
     CHECK(reported_tool_capacities(t) == std::vector<int>{3, 2, 2, 2});
 }
+
+namespace {
+// A one-tool printer with a nine-position hotend rack, as the H3C.
+PrintConfig rack_printer_config()
+{
+    PrintConfig config = printer_config({{"nozzle_diameter", "0.4"}, {"extruder_max_nozzle_count", "9"}, {"nozzle_volume_type", "Hybrid"}});
+    config.handle_hotend_as_extruder.value = true;
+    return config;
+}
+
+// The profile's per-position hotend types, which only the full config holds: a TPU285 hotend at position 7.
+DynamicPrintConfig rack_profile_defaults()
+{
+    DynamicPrintConfig defaults;
+    defaults.set_deserialize_strict("extruder_max_nozzle_count", "9");
+    defaults.set_deserialize_strict("nozzle_diameter", "0.4");
+    defaults.set_deserialize_strict("default_nozzle_volume_type",
+                                    "Standard,Standard,Standard,Standard,Standard,Standard,Standard,TPU285,Standard");
+    return defaults;
+}
+} // namespace
+
+TEST_CASE("A one-tool nozzle rack lists the profile's hotend at each rack position", "[MachineTopology]")
+{
+    const DynamicPrintConfig defaults = rack_profile_defaults();
+    const MachineTopology    t        = describe_topology(rack_printer_config(), false, nullptr, &defaults);
+
+    CHECK(t.has_one_tool_rack());
+    REQUIRE(t.nozzles.size() == 9);
+    for (int position = 0; position < 9; ++position) {
+        INFO("Position " << position);
+        CHECK(t.nozzles[size_t(position)].position == position);
+        CHECK(t.nozzles[size_t(position)].installed);
+        CHECK(t.nozzles[size_t(position)].flow_type == (position == 7 ? nvtTPU285 : nvtStandard));
+    }
+}
+
+TEST_CASE("A one-tool nozzle rack lists the rack the project saved, with empty positions not installed", "[MachineTopology]")
+{
+    // The printer last reported a 0.4 hotend at position 0, a 0.8 at position 3 and a TPU285 at position 7.
+    PrintConfig config = rack_printer_config();
+    config.extruder_nozzle_count.values       = {3};
+    config.extruder_nozzle_volume_type.values = {int(nvtStandard), int(nvtStandard), int(nvtTPU285)};
+    config.extruder_nozzle_diameter.values    = {0.4, 0.8, 0.4};
+    config.extruder_nozzle_slot.values        = {0, 3, 7};
+    const DynamicPrintConfig defaults = rack_profile_defaults();
+    const MachineTopology    t        = describe_topology(config, false, nullptr, &defaults);
+
+    REQUIRE(t.nozzles.size() == 9);
+    CHECK(t.nozzles[0].installed);
+    CHECK_FALSE(t.nozzles[1].installed);
+    CHECK(t.nozzles[3].installed);
+    CHECK_THAT(t.nozzles[3].diameter, Catch::Matchers::WithinAbs(0.8, 1e-9));
+    CHECK(t.nozzles[7].flow_type == nvtTPU285);
+    CHECK_FALSE(t.nozzles[8].installed);
+}
+
+TEST_CASE("A unit with one lane per rack position feeds each position from its own lane", "[MachineTopology]")
+{
+    const DynamicPrintConfig defaults = rack_profile_defaults();
+
+    PrintConfig nine_lanes = rack_printer_config();
+    nine_lanes.set_deserialize_strict("extruder_ams_count", "9#1");
+    const MachineTopology fed = describe_topology(nine_lanes, false, nullptr, &defaults);
+    REQUIRE(fed.nozzles.size() == 9);
+    for (int position = 0; position < 9; ++position)
+        CHECK(fed.nozzles[size_t(position)].feed_lane == position);
+
+    // A four-lane unit feeds the tool as a whole.
+    PrintConfig four_lanes = rack_printer_config();
+    four_lanes.set_deserialize_strict("extruder_ams_count", "4#1");
+    for (const MachineTopology::Nozzle &nozzle : describe_topology(four_lanes, false, nullptr, &defaults).nozzles)
+        CHECK(nozzle.feed_lane == -1);
+}
+
+TEST_CASE("A rack's filament nozzle is its first installed hotend", "[MachineTopology]")
+{
+    PrintConfig config = rack_printer_config();
+    config.extruder_nozzle_count.values       = {2};
+    config.extruder_nozzle_volume_type.values = {int(nvtHighFlow), int(nvtStandard)};
+    config.extruder_nozzle_diameter.values    = {0.6, 0.4};
+    config.extruder_nozzle_slot.values        = {2, 4};
+    const MachineTopology t = describe_topology(config, false);
+
+    const NozzleKind kind = filament_nozzle(t, {1}, true, 1);
+    CHECK_THAT(kind.diameter, Catch::Matchers::WithinAbs(0.6, 1e-9));
+    CHECK(kind.flow_type == nvtHighFlow);
+}

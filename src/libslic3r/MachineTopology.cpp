@@ -2,6 +2,7 @@
 
 #include "libslic3r/Config.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/MultiNozzleUtils.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -13,6 +14,12 @@ namespace Slic3r {
 bool MachineTopology::has_nozzle_rack() const
 {
     return std::any_of(tools.begin(), tools.end(), [](const Tool &tool) { return tool.nozzle_positions > 1; });
+}
+
+bool MachineTopology::has_one_tool_rack() const
+{
+    return tools.size() == 1 && tools.front().nozzle_positions > 1 &&
+           std::any_of(nozzles.begin(), nozzles.end(), [](const Nozzle &nozzle) { return nozzle.position >= 0; });
 }
 
 int MachineTopology::own_lanes(int tool) const
@@ -48,16 +55,34 @@ static int nozzle_positions(const PrintConfig &config, size_t tool)
     return positions[tool];
 }
 
-MachineTopology describe_topology(const PrintConfig &config, bool has_filament_switcher, const ReportedCapabilities *reported)
+MachineTopology describe_topology(const PrintConfig &config, bool has_filament_switcher, const ReportedCapabilities *reported,
+                                  const ConfigBase *full_config)
 {
     MachineTopology t;
     const size_t tool_count = config.nozzle_diameter.values.size();
+
+    // A one-tool nozzle rack lists the hotend at each rack position, which can differ by position or be missing.
+    const std::vector<MultiNozzleUtils::RackPosition> rack =
+        MultiNozzleUtils::rack_positions(config, full_config != nullptr ? *full_config : static_cast<const ConfigBase &>(config));
 
     for (size_t i = 0; i < tool_count; ++i) {
         MachineTopology::Tool tool;
         tool.bowden           = i < config.extruder_type.values.size() && config.extruder_type.values[i] == etBowden;
         tool.nozzle_positions = nozzle_positions(config, i);
         t.tools.push_back(tool);
+
+        if (i == 0 && !rack.empty()) {
+            for (size_t position = 0; position < rack.size(); ++position) {
+                MachineTopology::Nozzle nozzle;
+                nozzle.tool      = 0;
+                nozzle.diameter  = rack[position].diameter;
+                nozzle.flow_type = rack[position].volume_type;
+                nozzle.position  = int(position);
+                nozzle.installed = rack[position].installed;
+                t.nozzles.push_back(nozzle);
+            }
+            continue;
+        }
 
         // Every position holds the tool's own nozzle, as the profile has one diameter and flow type per tool.
         MachineTopology::Nozzle nozzle;
@@ -86,6 +111,20 @@ MachineTopology describe_topology(const PrintConfig &config, bool has_filament_s
             }
     }
 
+    // A unit that feeds the rack's tool with one lane per rack position feeds each position from its own lane
+    // (#18438 question 1): lane N feeds the hotend at position N, and it keeps that feed on the toolhead.
+    if (t.has_one_tool_rack())
+        for (const MachineTopology::MaterialUnit &unit : t.material_units) {
+            const bool feeds_rack_tool = unit.lane_feeds.empty() ? unit.feeds.size() == 1 && unit.feeds.front() == 0 :
+                                                                   std::all_of(unit.lane_feeds.begin(), unit.lane_feeds.end(), [](int tool) { return tool == 0; });
+            if (!feeds_rack_tool || unit.lane_count != t.tools.front().nozzle_positions)
+                continue;
+            for (MachineTopology::Nozzle &nozzle : t.nozzles)
+                if (nozzle.position >= 0)
+                    nozzle.feed_lane = nozzle.position;
+            break;
+        }
+
     t.master_tool = config.master_extruder_id.value - 1;
     return t;
 }
@@ -112,8 +151,11 @@ NozzleKind filament_nozzle(const MachineTopology &topology, const std::vector<in
         tool = 0;
 
     NozzleKind kind;
-    const auto first = std::find_if(topology.nozzles.begin(), topology.nozzles.end(),
-                                    [tool](const MachineTopology::Nozzle &nozzle) { return nozzle.tool == tool; });
+    auto first = std::find_if(topology.nozzles.begin(), topology.nozzles.end(),
+                              [tool](const MachineTopology::Nozzle &nozzle) { return nozzle.tool == tool && nozzle.installed; });
+    if (first == topology.nozzles.end())
+        first = std::find_if(topology.nozzles.begin(), topology.nozzles.end(),
+                             [tool](const MachineTopology::Nozzle &nozzle) { return nozzle.tool == tool; });
     if (first == topology.nozzles.end())
         return kind;
     kind.diameter  = first->diameter;
