@@ -23,6 +23,7 @@
 #include <functional>
 #include <optional>
 #include <deque>
+#include <numeric>
 #include <regex>
 #include <initializer_list>
 
@@ -146,27 +147,6 @@ std::string get_preset_canonical_name(const std::string &preset_bare_name, const
 std::string user_presets_lock_path(bool read_only)
 {
     return read_only || data_dir().empty() ? std::string() : (fs::path(data_dir()) / (PRESET_USER_DIR ".lock")).string();
-}
-
-// Removes a preset file the scan could not load, and its .info, under the lock.
-// The scan passes read_only when it could not take the lock, since the file may
-// then be another instance's fresh write that it merely raced.
-static void remove_preset_files(const std::string &preset_file, bool read_only)
-{
-    if (read_only)
-        return;
-    InstanceLock instance_lock(user_presets_lock_path());
-    // A symlink whose target is missing stays, since the target may come back; one
-    // that cannot even be followed is removed like any other unreadable file.
-    auto remove = [](const fs::path &file) {
-        boost::system::error_code ec;
-        if (fs::status(file, ec).type() != fs::file_not_found)
-            fs::remove(file, ec);
-    };
-    fs::path file_path(preset_file);
-    remove(file_path);
-    file_path.replace_extension(".info");
-    remove(file_path);
 }
 
 std::string get_preset_bare_name(const std::string &canonical_name)
@@ -1255,6 +1235,7 @@ static std::vector<std::string> s_Preset_print_options{
     "staggered_inner_seams",
     "wall_sequence",
     "is_infill_first",
+    "first_layer_infill_first",
     "sparse_infill_density",
     "fill_multiline",
     "sparse_infill_strategy",
@@ -1321,7 +1302,7 @@ static std::vector<std::string> s_Preset_print_options{
     "max_volumetric_extrusion_rate_slope", "max_volumetric_extrusion_rate_slope_segment_length","extrusion_rate_smoothing_external_perimeter_only",
     "inner_wall_speed", "outer_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed",
     "top_surface_speed", "support_speed", "support_object_xy_distance", "support_object_first_layer_gap", "support_interface_speed",
-    "bridge_speed", "internal_bridge_speed", "gap_infill_speed", "travel_speed", "travel_speed_z", "initial_layer_speed",
+    "bridge_speed", "internal_bridge_speed", "wave_bridge_speed", "gap_infill_speed", "travel_speed", "travel_speed_z", "initial_layer_speed",
     "outer_wall_acceleration", "initial_layer_acceleration", "top_surface_acceleration", "default_acceleration", "skirt_type", "skirt_loops", "skirt_speed","min_skirt_length", "skirt_distance", "skirt_start_angle", "skirt_height","single_loop_draft_shield", "draft_shield",
     "brim_width", "leading_brim_length", "extra_brim_width", "brim_object_gap", "brim_flow_ratio", "brim_use_efc_outline", "combine_brims", "brim_type", "brim_ears_max_angle", "brim_ears_detection_length", "brim_ears_outer_only", "enable_support", "support_type", "support_threshold_angle", "support_threshold_overlap","enforce_support_layers",
     "raft_layers", "raft_first_layer_density", "raft_first_layer_expansion", "raft_contact_distance", "raft_expansion",
@@ -1513,6 +1494,10 @@ static std::vector<std::string> s_Preset_print_options{
     "retract_after_outer_wall",
     "bridge_density",
     "internal_bridge_density",
+    "bridge_pattern",
+    "cantilever_bridge_pattern", "thick_wave_bridges",
+    "bridge_fill_order",
+    "bridge_global_fill",
     "precise_outer_wall",
     "bridge_acceleration",
     "sparse_infill_acceleration",
@@ -1527,6 +1512,7 @@ static std::vector<std::string> s_Preset_print_options{
     "initial_layer_travel_jerk",
     "exclude_object",
     "exclude_object_tolerance",
+    "gcode_overhangs",
     "slow_down_layers",
     "infill_anchor",
     "infill_anchor_max",
@@ -1550,6 +1536,7 @@ static std::vector<std::string> s_Preset_print_options{
     "toolchange_ordering",
     "toolchange_cyclic_order",
     "toolchange_cyclic_first_layer",
+    "toolchange_cyclic_reduce_purge",
     "wipe_tower_rotation_angle",
     "tree_support_branch_distance_organic",
     "tree_support_branch_diameter_organic",
@@ -1684,7 +1671,7 @@ static std::vector<std::string> s_Preset_printer_options {
     "bed_exclude_volumes", "bed_exclude_volume_mode", "extruder_bed_exclude_volumes",
     "gcode_flavor", "gcode_skip_config_block",
     "fan_kickstart", "part_cooling_fan_min_pwm", "fan_speedup_time", "fan_speedup_overhangs",
-    "single_extruder_multi_material", "manual_filament_change", "file_start_gcode", "machine_start_gcode", "machine_end_gcode", "before_layer_change_gcode", "printing_by_object_gcode", "layer_change_gcode", "time_lapse_gcode", "wrapping_detection_gcode", "change_filament_gcode", "change_extrusion_role_gcode",
+    "single_extruder_multi_material", "lane_feeds", "manual_filament_change", "file_start_gcode", "machine_start_gcode", "machine_end_gcode", "before_layer_change_gcode", "printing_by_object_gcode", "layer_change_gcode", "time_lapse_gcode", "wrapping_detection_gcode", "change_filament_gcode", "change_extrusion_role_gcode",
     "printer_model", "printer_variant", "printer_extruder_id", "printer_extruder_variant", "extruder_variant_list", "default_nozzle_volume_type",
     "printable_height", "extruder_printable_height", "extruder_clearance_radius", "extruder_clearance_height_to_lid", "extruder_clearance_height_to_rod", "extruder_clearance_dist_to_rod",
     "nozzle_height", "master_extruder_id",
@@ -1956,7 +1943,6 @@ PresetCollection::UserPresetLoad PresetCollection::resolve_user_preset(
         if (! config_substitutions.empty())
             out.substitutions.push_back({ preset.name, m_type, PresetConfigSubstitutions::Source::UserFile, preset.file, std::move(config_substitutions) });
         if (!reason.empty()) {
-            out.discard_file = true;
             out.errors.push_back((boost::format("parse config %1% failed") % preset.file).str());
             return out;
         }
@@ -2008,6 +1994,10 @@ PresetCollection::UserPresetLoad PresetCollection::resolve_user_preset(
         else {
             auto inherits_config2 = dynamic_cast<ConfigOptionString *>(inherits_config);
             if ((inherits_config2 && !inherits_config2->value.empty())) {
+                //ORCA: the parent may be a sibling of this pass that has not joined the
+                //      collection yet, so say which failure this is and let load_presets()
+                //      decide whether to retry or to report.
+                out.missing_parent = true;
                 out.errors.push_back((boost::format("can not find parent %1% for config %2%!") % inherits_config2->value % preset.file).str());
                 return out;
             }
@@ -2038,16 +2028,14 @@ PresetCollection::UserPresetLoad PresetCollection::resolve_user_preset(
 
         preset.loaded = true;
         out.complete = true;
+        out.install = true;
     } catch (const std::ifstream::failure &err) {
-        out.discard_file = true;
         out.errors.push_back((boost::format("The user-config cannot be loaded: %1%. Reason: %2%") % preset.file % err.what()).str());
         //throw Slic3r::RuntimeError(std::string("The selected preset cannot be loaded: ") + preset.file + "\n\tReason: " + err.what());
     } catch (const std::runtime_error &err) {
-        out.discard_file = true;
         out.errors.push_back((boost::format("Failed loading the user-config file: %1%. Reason: %2%") % preset.file % err.what()).str());
         //throw Slic3r::RuntimeError(std::string("Failed loading the preset file: ") + preset.file + "\n\tReason: " + err.what());
     }
-    out.install = true;
     return out;
 }
 
@@ -2064,8 +2052,6 @@ void PresetCollection::commit_user_preset(UserPresetLoad &&loaded, std::deque<Pr
         ++m_errors;
         BOOST_LOG_TRIVIAL(error) << error;
     }
-    if (loaded.discard_file)
-        remove_preset_files(loaded.preset.file, read_only);
     if (!loaded.install)
         return;
 
@@ -2159,48 +2145,108 @@ void PresetCollection::load_presets(
         }
     }
 
-    resolve_then_commit<CNumericLocalesSetter>(files.size(),
-        [&](size_t i) {
-            return this->resolve_user_preset(files[i].path, files[i].canonical_name, resolved_origin, substitution_rule,
-                                             extruder_id_name, extruder_variant_name, key_set1, key_set2, read_only);
-        },
-        [&](size_t i, UserPresetLoad &&loaded) {
-            // Resolve read the files without the lock, so another instance may have saved
-            // over them since. A file that changed is resolved again under the lock before
-            // commit removes or rewrites it, which also keeps its .json and .info from two
-            // different saves apart. Without the lock nothing is checked, so commit leaves
-            // the files alone.
-            const std::string lock_path = user_presets_lock_path(read_only);
-            InstanceLock      instance_lock(lock_path);
-            if (instance_lock.locked()) {
-                const PresetFilesOnDisk   on_disk = PresetFilesOnDisk::read(files[i].path);
-                boost::system::error_code ec;
-                // The link itself, and a stat error counts as present, so a file that is
-                // there but cannot be read is still counted and removed by commit.
-                if (! on_disk.json && fs::symlink_status(files[i].path, ec).type() == fs::file_not_found)
-                    return; // removed by another instance since it was read
-                if (! (on_disk == loaded.on_disk)) {
-                    CNumericLocalesSetter locales_setter;
-                    loaded = this->resolve_user_preset(files[i].path, files[i].canonical_name, resolved_origin, substitution_rule,
-                                                       extruder_id_name, extruder_variant_name, key_set1, key_set2, read_only);
+    //ORCA: directory_iterator hands these back in whatever order the filesystem keeps them --
+    //      hash order on ext4, XFS and btrfs, not name order. Sorting fixes the order presets
+    //      are committed in, and with it the order of their aliases and log lines, so a
+    //      directory loads the same way on every machine. It is not what makes the retry
+    //      below correct: a pass resolves against m_presets while its own presets wait in
+    //      presets_loaded, so a sibling parent is invisible within a pass whatever the order.
+    std::sort(files.begin(), files.end(),
+              [](const UserPresetFile &l, const UserPresetFile &r) { return l.path < r.path; });
+
+    //ORCA: a preset may inherit another preset from this very directory. A pass resolves
+    //      against m_presets while its own presets wait in presets_loaded, so a child whose
+    //      parent is a sibling could not see it and was dropped with "can not find parent".
+    //      Defer those, publish the pass, and retry, repeating while a pass still resolves
+    //      something, so a chain of any depth loads whatever order the directory lists it in.
+    //      A pass that resolves nothing has only genuinely missing parents left, and the last
+    //      pass reports them exactly as before.
+    std::vector<size_t> pending(files.size());
+    std::iota(pending.begin(), pending.end(), size_t(0));
+    size_t presets_loaded_total = 0;
+    while (! pending.empty()) {
+        std::vector<size_t>         deferred;
+        // A deque: UserPresetLoad is move-only (its substitutions hold unique_ptrs), and a
+        // vector would want to copy them when it grows.
+        std::deque<UserPresetLoad>  deferred_loads;
+        resolve_then_commit<CNumericLocalesSetter>(pending.size(),
+            [&](size_t k) {
+                const size_t i = pending[k];
+                return this->resolve_user_preset(files[i].path, files[i].canonical_name, resolved_origin, substitution_rule,
+                                                 extruder_id_name, extruder_variant_name, key_set1, key_set2, read_only);
+            },
+            [&](size_t k, UserPresetLoad &&loaded) {
+                const size_t i = pending[k];
+                // Resolve read the files without the lock, so another instance may have saved
+                // over them since. A file that changed is resolved again under the lock before
+                // commit rewrites it, which also keeps its .json and .info from two
+                // different saves apart. Without the lock nothing is checked, so commit leaves
+                // the files alone.
+                const std::string lock_path = user_presets_lock_path(read_only);
+                InstanceLock      instance_lock(lock_path);
+                if (instance_lock.locked()) {
+                    const PresetFilesOnDisk   on_disk = PresetFilesOnDisk::read(files[i].path);
+                    boost::system::error_code ec;
+                    // The link itself, and a stat error counts as present, so a file that is
+                    // there but cannot be read is still reported by commit.
+                    if (! on_disk.json && fs::symlink_status(files[i].path, ec).type() == fs::file_not_found)
+                        return; // removed by another instance since it was read
+                    if (! (on_disk == loaded.on_disk)) {
+                        CNumericLocalesSetter locales_setter;
+                        loaded = this->resolve_user_preset(files[i].path, files[i].canonical_name, resolved_origin, substitution_rule,
+                                                           extruder_id_name, extruder_variant_name, key_set1, key_set2, read_only);
+                    }
+                }
+                //ORCA: the parent it named may be a sibling that this pass is about to publish,
+                //      so hand it back for a retry instead of counting it as an error. Keeping
+                //      the load lets a pass that resolves nothing report these without reading
+                //      the same files again; it returned before a config was built, so what it
+                //      holds is the file text it was read from.
+                if (loaded.missing_parent) {
+                    deferred.push_back(i);
+                    deferred_loads.push_back(std::move(loaded));
+                    return;
+                }
+                const bool leave_files = read_only || (! lock_path.empty() && ! instance_lock.locked());
+                try {
+                    this->commit_user_preset(std::move(loaded), presets_loaded, substitutions, preset_loaded_fn, leave_files);
+                } catch (const std::runtime_error &err) {
+                    errors_cummulative += err.what();
+                    errors_cummulative += "\n";
+                }
+            });
+
+        // A pass that deferred everything it tried resolved no new parent, so no later pass
+        // could either: what is left are genuinely missing parents. Report them from the loads
+        // this pass already produced, exactly as commit would have.
+        if (deferred.size() == pending.size()) {
+            for (UserPresetLoad &orphan : deferred_loads) {
+                try {
+                    this->commit_user_preset(std::move(orphan), presets_loaded, substitutions, preset_loaded_fn, true);
+                } catch (const std::runtime_error &err) {
+                    errors_cummulative += err.what();
+                    errors_cummulative += "\n";
                 }
             }
-            const bool leave_files = read_only || (! lock_path.empty() && ! instance_lock.locked());
-            // Committing can remove an unreadable preset's file, and a filesystem error
-            // there is reported without stopping the rest of the directory.
-            try {
-                this->commit_user_preset(std::move(loaded), presets_loaded, substitutions, preset_loaded_fn, leave_files);
-            } catch (const std::runtime_error &err) {
-                errors_cummulative += err.what();
-                errors_cummulative += "\n";
-            }
-        });
+            break;
+        }
+        pending = std::move(deferred);
+        // Publish what this pass loaded, so the retry can inherit from it. find_preset()
+        // binary searches m_presets, so it has to be sorted before the next pass reads it.
+        if (! pending.empty() && ! presets_loaded.empty()) {
+            presets_loaded_total += presets_loaded.size();
+            m_presets.insert(m_presets.end(), std::make_move_iterator(presets_loaded.begin()), std::make_move_iterator(presets_loaded.end()));
+            presets_loaded.clear();
+            sort_presets();
+        }
+    }
 
+    presets_loaded_total += presets_loaded.size();
     if (presets_loaded.size() > 0)
         m_presets.insert(m_presets.end(), std::make_move_iterator(presets_loaded.begin()), std::make_move_iterator(presets_loaded.end()));
     sort_presets();
     //BBS: add config related logs
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": loaded %1% presets from %2%, type %3%")%presets_loaded.size() %dir %Preset::get_type_string(m_type);
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": loaded %1% presets from %2%, type %3%")%presets_loaded_total %dir %Preset::get_type_string(m_type);
     //this->select_preset(first_visible_idx());
     if (! errors_cummulative.empty())
         throw Slic3r::RuntimeError(errors_cummulative);

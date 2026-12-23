@@ -5,6 +5,7 @@
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/BeltTransform.hpp"
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/CommonDefs.hpp"
 #include "ExtrusionEntity.hpp"
 #include "libslic3r/GCodeReader.hpp"
@@ -64,6 +65,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <charconv>
 #include <string>
 #include <string_view>
@@ -103,20 +105,6 @@ static const Slic3r::Vec3f DEFAULT_EXTRUDER_OFFSET = Slic3r::Vec3f::Zero();
 
 namespace Slic3r {
 
-// Orca: per-extruder hotend cooling rate once the hotend is parked on a rack (H3C). A nil (NaN) or
-// missing entry falls back to that extruder's hotend_cooling_rate, so printers without a rack keep
-// their existing pre-heat timing.
-static std::vector<double> resolve_rack_cooling_rates(const std::vector<double> &on_rack, const std::vector<double> &cooling)
-{
-    const size_t n = std::max(on_rack.size(), cooling.size());
-    std::vector<double> out(n, 2.0);
-    for (size_t i = 0; i < n; ++i) {
-        const double fallback = cooling.empty() ? 2.0 : cooling[std::min(i, cooling.size() - 1)];
-        out[i] = (i < on_rack.size() && !std::isnan(on_rack[i])) ? on_rack[i] : fallback;
-    }
-    return out;
-}
-
 const std::vector<std::string> GCodeProcessor::Reserved_Tags = {
     " FEATURE: ",
     " WIPE_START",
@@ -148,7 +136,17 @@ const std::vector<std::string> GCodeProcessor::Reserved_Tags = {
     "@TOTAL_COST@",
     "@TOTAL_WIPE_TOWER_COST@",
     "@TOTAL_WIPE_TOWER_FILAMENT@",
-    " OUTER_OVERHANG_WALL"
+    " OUTER_OVERHANG_WALL",
+    // Orca: Store the unsupported extrusion-width percentage for preview coloring.
+    " OVERHANG: ",
+    // Orca: Preserve the reference-plane spacing independently of the extrusion's HEIGHT tag.
+    " OVERHANG_Z_DISTANCE: ",
+    // Orca: Chunked local overhang samples for a fitted arc.
+    " OVERHANG_ARC: ",
+    // Orca: Inline marker binding the preceding samples to this exact arc command.
+    " OVERHANG_ARC_APPLY",
+    " OVERHANG_LINE: ",
+    " OVERHANG_LINE_APPLY"
 };
 
 const std::vector<std::string> GCodeProcessor::Reserved_Tags_compatible = {
@@ -182,7 +180,13 @@ const std::vector<std::string> GCodeProcessor::Reserved_Tags_compatible = {
     "@TOTAL_COST@",
     "@TOTAL_WIPE_TOWER_COST@",
     "@TOTAL_WIPE_TOWER_FILAMENT@",
-    " OUTER_OVERHANG_WALL"
+    " OUTER_OVERHANG_WALL",
+    "OVERHANG:",
+    "OVERHANG_Z_DISTANCE:",
+    "OVERHANG_ARC:",
+    "OVERHANG_ARC_APPLY",
+    "OVERHANG_LINE:",
+    "OVERHANG_LINE_APPLY"
 };
 
 
@@ -873,6 +877,15 @@ template<typename T>
             return false;
         }
     }
+}
+
+// Orca: parse_number() for overhang metadata, which an empty field never satisfies: the legacy floating-point
+// converter reads an empty field as zero. The other converters reject it themselves, so only a build with the legacy
+// one can tell the check from the parse.
+template<typename T>
+[[nodiscard]] static inline bool parse_overhang_number(const std::string_view sv, T &out)
+{
+    return !sv.empty() && parse_number(sv, out);
 }
 
 namespace {
@@ -2055,7 +2068,6 @@ void GCodeProcessor::run_second_pass_injection()
                 m_has_filament_switcher,
                 m_filament_pre_cooling_temp,
                 m_hotend_cooling_rate,
-                m_hotend_cooling_rate_on_rack,
                 m_hotend_heating_rate,
                 m_skippable_blocks,
                 m_extruder_max_nozzle_count,
@@ -2358,10 +2370,7 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
 
     int extruder_id = get_valid_extruder_id(block.last_nozzle_id);
     float ext_heating_rate = value_at_or_front(heating_rate, extruder_id, 1.0);
-    // Cooling right after extruding differs from cooling once the hotend is completely free: printers that
-    // park it on a rack away from the toolhead (H3C) cool slower there. The two rates are equal elsewhere.
     float ext_cooling_rate = value_at_or_front(cooling_rate, extruder_id, 1.0);
-    float ext_cooling_rate_when_free = value_at_or_front(cooling_rate_on_rack, extruder_id, double(ext_cooling_rate));
 
     auto add_M104_lines = [&](int gcode_id, int target_extruder, int target_temp, int target_filament, bool skippable, int next_filament_idx, int next_nozzle_id, TimeProcessor::InsertLineType type, const std::string& comment = std::string()) {
         auto format_line_M104 = [&](int target_extruder, int target_temp, int target_filament, bool skippable, int next_filament_idx, int next_nozzle_id, const std::string& comment = std::string()) -> std::vector<std::string> {
@@ -2437,7 +2446,7 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
         return;
     }
     // perform cooling first and then perform heating
-    float mid_temp = std::max(room_temperature, (curr_temp * ext_heating_rate + target_temp * ext_cooling_rate_when_free - complete_free_time_gap * ext_cooling_rate_when_free * ext_heating_rate) / (ext_cooling_rate_when_free + ext_heating_rate));
+    float mid_temp = std::max(room_temperature, (curr_temp * ext_heating_rate + target_temp * ext_cooling_rate - complete_free_time_gap * ext_cooling_rate * ext_heating_rate) / (ext_cooling_rate + ext_heating_rate));
     float heating_temp = target_temp - mid_temp;
     float heating_start_time = move_iter_upper->time[valid_machine_id] - heating_temp / ext_heating_rate;
     auto heating_move_iter = std::upper_bound(move_iter_lower, move_iter_upper + 1, heating_start_time, [valid_machine_id = this->valid_machine_id](float time, const GCodeProcessorResult::MoveVertex& a) { return time < a.time[valid_machine_id]; });
@@ -2448,7 +2457,7 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
 
     // get the insert pos of heat cmd and recalculate time gap and delta temp
     float real_cooling_time = heating_move_iter->time[valid_machine_id] - move_iter_lower->time[valid_machine_id];
-    int real_delta_temp = std::min((int) (real_cooling_time * ext_cooling_rate_when_free), (int) curr_temp);
+    int real_delta_temp = std::min((int) (real_cooling_time * ext_cooling_rate), (int) curr_temp);
     if (real_delta_temp == 0)
         return;
     int cooling_temp = std::max((int) room_temperature, (int) curr_temp - real_delta_temp);
@@ -2737,11 +2746,13 @@ void GCodeProcessorResult::reset() {
 
     // moves and lines_ends grow with the print: free them, as no reset result reuses the capacity.
     clear_and_shrink(moves);
+    clear_and_shrink(overhang_line_profiles);
     plate_mass = {};
     first_layer_print_bbox.reset();
     object_masses.clear();
     body_masses.clear();
     support_masses.clear();
+    has_overhang_metadata = false;
     clear_and_shrink(lines_ends);
     printable_area = Pointfs();
     //BBS: add bed exclude area
@@ -3052,6 +3063,7 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
     BoundingBox plate_printable_bbox = plate_printable_poly.bounding_box();
     if (plate_printable_poly.is_valid()) {
         plate_printable_bbox.offset(scale_(2.0)); // Expand the range to provide a tolerance
+        BuildVolume::open_edge(plate_printable_bbox, m_belt_open_edge);
     } else
         plate_printable_bbox.defined = false; //when this is used, the printable area config was missing, something wrong
 
@@ -3217,7 +3229,6 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
         m_filament_types[idx] = config.filament_type.get_at(idx);
     m_nozzle_diameter                    = config.nozzle_diameter.values;
     m_hotend_cooling_rate                = config.hotend_cooling_rate.values;
-    m_hotend_cooling_rate_on_rack        = resolve_rack_cooling_rates(config.hotend_cooling_rate_on_rack.values, m_hotend_cooling_rate);
     m_hotend_heating_rate                = config.hotend_heating_rate.values;
     m_filament_pre_cooling_temp          = config.filament_pre_cooling_temperature.values;
     m_filament_preheat_temperature_delta = config.filament_preheat_temperature_delta.values;
@@ -3319,6 +3330,16 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
     m_machine_frame_transform.init_from_config(config);
     m_result.machine_frame_transform_active = m_machine_frame_transform.is_active();
     m_belt_printer = config.belt_printer.value;
+    // The bed-area check compares G-code X and Y, so the open edge follows the axis remap. A belt axis
+    // remapped to G-code Z is never checked there and needs no opening.
+    m_belt_open_edge.reset();
+    if (const std::optional<BedOpenEdge> edge = BeltTransformPipeline::infinite_axis_edge(config))
+        for (const int gcode_axis : { 0, 1 }) {
+            const int remap = static_cast<int>((gcode_axis == 0 ? config.gcode_remap_x : config.gcode_remap_y).value);
+            // Values 0-2 are pos_x/y/z; neg_* and rev_* (3-8) flip the sign of the source axis remap % 3.
+            if (remap % 3 == edge->axis)
+                m_belt_open_edge = BedOpenEdge{ gcode_axis, edge->at_max != (remap >= 3) };
+        }
     m_belt_linear  = m_belt_printer ? std::optional<Matrix3d>(BeltTransformPipeline::build_gcode_back_transform(config).linear()) :
                                       std::nullopt;
 
@@ -3414,9 +3435,6 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
     const ConfigOptionFloatsNullable* hotend_cooling_rate = config.option<ConfigOptionFloatsNullable>("hotend_cooling_rate");
     if (hotend_cooling_rate != nullptr)
         m_hotend_cooling_rate = hotend_cooling_rate->values;
-    const ConfigOptionFloatsNullable* hotend_cooling_rate_on_rack = config.option<ConfigOptionFloatsNullable>("hotend_cooling_rate_on_rack");
-    m_hotend_cooling_rate_on_rack = resolve_rack_cooling_rates(
-        hotend_cooling_rate_on_rack != nullptr ? hotend_cooling_rate_on_rack->values : std::vector<double>{}, m_hotend_cooling_rate);
 
     const ConfigOptionFloatsNullable* hotend_heating_rate = config.option<ConfigOptionFloatsNullable>("hotend_heating_rate");
     if (hotend_heating_rate != nullptr)
@@ -3847,6 +3865,12 @@ void GCodeProcessor::reset()
     m_fan_speed = 0.0f;
     m_z_offset = 0.0f;
     m_pressure_advance = 0.0f;
+    // Orca: Imported G-code without overhang tags is treated as fully supported.
+    m_overhang_percentage = 0.0f;
+    m_overhang_z_distance = 0.0f;
+    m_overhang_profile.clear();
+    m_overhang_profile_samples = 0;
+    m_open_overhang_line_profile = 0;
 
     m_extrusion_role = erNone;
 
@@ -3877,7 +3901,7 @@ void GCodeProcessor::reset()
     // each slice.
     m_filament_types.clear();
     m_nozzle_diameter.clear();
-    m_hotend_cooling_rate = m_hotend_heating_rate = m_hotend_cooling_rate_on_rack = { 2.f };
+    m_hotend_cooling_rate = m_hotend_heating_rate = { 2.f };
     m_filament_pre_cooling_temp = { 0 };
     m_filament_preheat_temperature_delta.clear();
     m_enable_pre_heating = false;
@@ -4533,6 +4557,10 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     // extrusion role tag
     if (boost::starts_with(comment, machine_tag(ETags::Role))) {
         set_extrusion_role(ExtrusionEntity::string_to_role(comment.substr(machine_tag(ETags::Role).length())));
+        // A measured role entered without a fresh reading must not inherit the model printed before
+        // a support or another unmeasured section.
+        if (!measures_overhang(m_extrusion_role))
+            m_overhang_percentage = 0.0f;
         if (m_extrusion_role == erExternalPerimeter)
             m_seams_detector.activate(true);
         m_processing_start_custom_gcode = (m_extrusion_role == erCustom && m_g1_line_id == 0);
@@ -4694,6 +4722,89 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
         if (boost::starts_with(comment, machine_tag(ETags::Width))) {
             if (!parse_number(comment.substr(machine_tag(ETags::Width).size()), m_forced_width))
                 BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid value for Width (" << comment << ").";
+            return;
+        }
+        // Orca: Accept only finite, nonnegative spacing. Invalid tags clear a stale override, and this
+        // auxiliary tag alone must not advertise overhang data when no percentages were provided.
+        if (boost::starts_with(comment, machine_tag(ETags::Overhang_Z_Distance))) {
+            float z_distance = 0.0f;
+            if (!parse_overhang_number(comment.substr(machine_tag(ETags::Overhang_Z_Distance).size()), z_distance) ||
+                !std::isfinite(z_distance) || z_distance < 0.0f) {
+                m_overhang_z_distance = 0.0f;
+                BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid Overhang Z distance (" << comment << ").";
+                return;
+            }
+            m_overhang_z_distance = z_distance;
+            return;
+        }
+        // Orca: Validate a temporary value before publishing it: parsing can partially succeed, and
+        // clamping alone does not reject NaN. Clear invalid readings so they cannot poison preview colors.
+        if (boost::starts_with(comment, machine_tag(ETags::Overhang))) {
+            // Orca: A new scalar reading supersedes any pending profile from preceding metadata,
+            // and starts a new line: the pieces of a split line carry no metadata between them.
+            m_overhang_profile.clear();
+            m_overhang_profile_samples = 0;
+            m_open_overhang_line_profile = 0;
+            float percentage = 0.0f;
+            if (!parse_overhang_number(comment.substr(machine_tag(ETags::Overhang).size()), percentage) ||
+                !std::isfinite(percentage)) {
+                m_overhang_percentage = 0.0f;
+                BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid value for Overhang (" << comment << ").";
+                return;
+            }
+            m_overhang_percentage = std::clamp(percentage, 0.0f, MAX_OVERHANG_PERCENTAGE);
+            m_result.has_overhang_metadata = true;
+            return;
+        }
+        // Uniform profiles arrive as total,offset,percentages... in ordered chunks, a run of equal cells as
+        // value*count. Validate complete numbers, bounds and ordering before allowing a profile into the preview.
+        const bool arc_profile = boost::starts_with(comment, machine_tag(ETags::Overhang_Arc));
+        if (arc_profile || boost::starts_with(comment, machine_tag(ETags::Overhang_Line))) {
+            const ETags type = arc_profile ? ETags::Overhang_Arc : ETags::Overhang_Line;
+            m_open_overhang_line_profile = 0;
+            std::string_view data = comment.substr(machine_tag(type).size());
+            const auto next_token = [&data]() {
+                const size_t comma = data.find(',');
+                const std::string_view token = data.substr(0, comma);
+                data = comma == std::string_view::npos ? std::string_view{} : data.substr(comma + 1);
+                return token;
+            };
+            // Orca: The legacy numeric parser supports int, not size_t. Keep the bounded header portable
+            // and reject missing fields before calling converters that require a nonempty string.
+            int total = 0;
+            int offset = 0;
+            bool valid = !data.empty() && data.back() != ',' && parse_overhang_number(next_token(), total) &&
+                !data.empty() && parse_overhang_number(next_token(), offset) && !data.empty() &&
+                total >= 2 && total <= MAX_OVERHANG_PROFILE_SAMPLES && offset >= 0;
+            if (valid && offset == 0) {
+                m_overhang_profile.clear();
+                m_overhang_profile_samples = total;
+                m_overhang_profile_type = type;
+            }
+            valid = valid && type == m_overhang_profile_type &&
+                total == m_overhang_profile_samples && offset == GCodeProcessorResult::overhang_cells(m_overhang_profile);
+            while (valid && !data.empty()) {
+                const std::string_view token = next_token();
+                const size_t star = token.find('*');
+                float percentage = 0.0f;
+                int count = 1;
+                const size_t cells = GCodeProcessorResult::overhang_cells(m_overhang_profile);
+                valid = parse_overhang_number(token.substr(0, star), percentage) && std::isfinite(percentage) &&
+                    percentage >= 0.0f && percentage <= MAX_OVERHANG_PERCENTAGE &&
+                    (star == std::string_view::npos ||
+                        (parse_overhang_number(token.substr(star + 1), count) && count >= 2)) &&
+                    cells + size_t(count) <= size_t(total);
+                // Keep runs, whether the G-code wrote equal cells as value*count or one by one.
+                if (valid && !m_overhang_profile.empty() && m_overhang_profile.back().percentage == percentage)
+                    m_overhang_profile.back().end_cell = uint32_t(cells + count);
+                else if (valid)
+                    m_overhang_profile.push_back({uint32_t(cells + count), percentage});
+            }
+            if (!valid) {
+                m_overhang_profile.clear();
+                m_overhang_profile_samples = 0;
+                BOOST_LOG_TRIVIAL(error) << "GCodeProcessor encountered an invalid overhang profile (" << comment << ").";
+            }
             return;
         }
         // Orca: manual tool change tag
@@ -5318,6 +5429,11 @@ void GCodeProcessor::update_position_known_from_move(const GCodeReader::GCodeLin
 
 void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::optional<unsigned int>& remaining_internal_g1_lines)
 {
+    const bool new_profile = m_overhang_profile_samples != 0;
+    GCodeProcessorResult::OverhangRuns profile = take_overhang_profile(line, ETags::Overhang_Line);
+    Vec3f start = Vec3f::Zero();
+    if (!profile.empty() && !m_result.moves.empty())
+        start = m_result.moves.back().position;
     std::array<std::optional<double>, 4> g1_axes = { std::nullopt, std::nullopt, std::nullopt, std::nullopt };
     if (line.has_x()) g1_axes[X] = (double)line.x();
     if (line.has_y()) g1_axes[Y] = (double)line.y();
@@ -5334,6 +5450,39 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::o
             g1_feedrate = line.precise_value(F);
     }
     process_G1(g1_axes, g1_feedrate);
+    if (!new_profile && m_open_overhang_line_profile == 0)
+        return;
+    // Feedrate-only G1 commands may sit between the pieces of a split line.
+    if (!new_profile && !line.has_x() && !line.has_y() && !line.has_z() && !line.has_e())
+        return;
+    // A piece in a role the metadata does not measure ends the split line instead of extending it.
+    GCodeProcessorResult::MoveVertex *move = !m_result.moves.empty() && line.cmd() == "G1" && m_result.moves.back().gcode_id == m_line_id &&
+        m_result.moves.back().type == EMoveType::Extrude && measures_overhang(m_extrusion_role) ? &m_result.moves.back() : nullptr;
+    const unsigned int open_profile = std::exchange(m_open_overhang_line_profile, 0);
+    if (move == nullptr)
+        return;
+    // The planner processes the original G1 once. Only the renderer will subdivide its profile,
+    // including any actual-speed vertices inserted later by the time processor.
+    if (!profile.empty()) {
+        m_result.overhang_line_profiles.push_back({start, move->position, std::move(profile)});
+        move->overhang_profile_id = m_open_overhang_line_profile = static_cast<unsigned int>(m_result.overhang_line_profiles.size());
+        m_result.has_overhang_metadata = true;
+        return;
+    }
+    // The pressure equalizer and the fan mover split a G1 after the profile was written, keeping its marker on
+    // every piece. Extend the profile over the collinear pieces that follow, so each renders its own cells.
+    if (new_profile || open_profile == 0 || !has_inline_tag(line.comment(), ETags::Overhang_Line_Apply))
+        return;
+    GCodeProcessorResult::OverhangLineProfile &open = m_result.overhang_line_profiles[open_profile - 1];
+    const Vec3f chain = move->position - open.start;
+    const Vec3f covered = open.end - open.start;
+    const float chain_length_squared = chain.squaredNorm();
+    // Positions carry three decimals, so the previous end may sit a few microns off the extended line.
+    if (chain_length_squared <= covered.squaredNorm() || covered.dot(chain) <= 0.0f ||
+        (covered - chain * (covered.dot(chain) / chain_length_squared)).norm() > 0.01f)
+        return;
+    open.end = move->position;
+    move->overhang_profile_id = m_open_overhang_line_profile = open_profile;
 }
 
 void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes, const std::optional<double>& feedrate,
@@ -5468,6 +5617,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
             m_used_filaments.increase_model_caches(accounted_volume);
     }
 
+    float overhang_width_ratio = 0.f;
     if (type == EMoveType::Extrude) {
         float area_toolpath_cross_section = static_cast<float>(volume_extruded_filament) / delta_xyz;
         // volume extruded filament / tool displacement = area toolpath cross section
@@ -5513,6 +5663,10 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
         if (m_width == 0.0f)
             m_width = DEFAULT_TOOLPATH_WIDTH;
 
+        // Orca: The overhang angle uses the full width, whether tagged or derived from extrusion. Legacy G-code has
+        // no slice-plane spacing, which differs from the extrusion height when layers have different thicknesses.
+        if (measures_overhang(m_extrusion_role))
+            overhang_width_ratio = m_width / (m_overhang_z_distance > 0.0f ? m_overhang_z_distance : m_height);
         // clamp width to avoid artifacts which may arise from wrong values of m_height
         m_width = std::min(m_width, std::max(2.0f, 4.0f * m_height));
     }
@@ -5887,6 +6041,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
 
     // store move
     store_move_vertex(type);
+    m_result.moves.back().overhang_width_ratio = overhang_width_ratio;
 }
 
 void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
@@ -6218,8 +6373,63 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
     // do not save the move
 }
 
+bool GCodeProcessor::has_inline_tag(std::string_view comment, ETags tag)
+{
+    // Splitting on semicolons supports both an existing human-readable comment and an appended marker. The two tag
+    // dialects spell a marker alike but for its spacing, which trimming drops, so either dialect's marker matches.
+    const auto trim = [](std::string_view value) {
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
+            value.remove_prefix(1);
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
+            value.remove_suffix(1);
+        return value;
+    };
+    const std::string_view marker = trim(reserved_tag(tag, false));
+    while (!comment.empty()) {
+        const size_t separator = comment.find(';');
+        if (trim(comment.substr(0, separator)) == marker)
+            return true;
+        comment = separator == std::string_view::npos ? std::string_view{} : comment.substr(separator + 1);
+    }
+    return false;
+}
+
+GCodeProcessorResult::OverhangRuns GCodeProcessor::take_overhang_profile(const GCodeReader::GCodeLine& line, ETags type)
+{
+    if (m_overhang_profile_samples == 0)
+        return {};
+    // A profile is inert until an exact standalone marker in this motion's inline comment binds it.
+    const bool apply_overhang_profile = has_inline_tag(line.comment(), type == ETags::Overhang_Arc ?
+        ETags::Overhang_Arc_Apply : ETags::Overhang_Line_Apply);
+
+    // Feedrate-only G1 commands may be inserted between metadata and the extrusion.
+    if (type == ETags::Overhang_Line && !apply_overhang_profile &&
+        !line.has_x() && !line.has_y() && !line.has_z() && !line.has_e())
+        return {};
+
+    // Every motion consumes the candidate, marked or not. Missing chunks or a missing marker leave the scalar
+    // fallback untouched, so a removed or inserted line cannot carry a profile to an unmarked move.
+    GCodeProcessorResult::OverhangRuns overhang_profile;
+    if (apply_overhang_profile && m_overhang_profile_type == type)
+        overhang_profile.swap(m_overhang_profile);
+    else
+        m_overhang_profile.clear();
+    // Orca: An inline marker alone is not metadata: two empty containers also have matching sizes.
+    // Require the minimum valid profile length. A role the metadata does not measure stays N/A, whatever
+    // profile a foreign file attaches to it. The Overhang view becomes available once the profile colours an
+    // extrusion the result keeps.
+    if (!apply_overhang_profile || !measures_overhang(m_extrusion_role) || m_overhang_profile_samples < 2 ||
+        GCodeProcessorResult::overhang_cells(overhang_profile) != m_overhang_profile_samples)
+        overhang_profile.clear();
+    m_overhang_profile_samples = 0;
+    return overhang_profile;
+}
+
 void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool clockwise)
 {
+    const GCodeProcessorResult::OverhangRuns overhang_profile = take_overhang_profile(line, ETags::Overhang_Arc);
+    m_open_overhang_line_profile = 0;
+
     enum class EFitting { None, IJ, R };
     std::string_view axis_pos_I;
     std::string_view axis_pos_J;
@@ -6376,8 +6586,9 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
         m_smooth_arc = SmoothArc{ float(arc.start_radius()), tangent(rel_arc_start), tangent(rel_arc_end), true, false };
     }
 
-    auto internal_only_g1_line = [this](const AxisCoords& target, bool has_z, const std::optional<float>& feedrate,
-        const std::optional<float>& extrusion, const std::optional<unsigned int>& remaining_internal_g1_lines = std::nullopt) {
+    auto internal_only_g1_line = [this, &overhang_profile](const AxisCoords& target, bool has_z, const std::optional<float>& feedrate,
+        const std::optional<float>& extrusion, double start_fraction, double end_fraction,
+        const std::optional<unsigned int>& remaining_internal_g1_lines = std::nullopt) {
           std::array<std::optional<double>, 4> g1_axes = { target[X], target[Y], std::nullopt, std::nullopt };
           std::optional<double> g1_feedrate = std::nullopt;
           if (has_z)
@@ -6386,11 +6597,47 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
               g1_axes[E] = target[E];
           if (feedrate.has_value())
               g1_feedrate = (double)*feedrate / MMMIN_TO_MMSEC;
+          // Orca: Reuse the existing timing/geometry tessellation exactly. Each preview segment gets
+          // its local maximum, including interior profile samples so narrow unsupported patches survive.
+          // Interpolate boundary readings because profile spacing need not match firmware segmentation.
+          const float fallback = m_overhang_percentage;
+          if (const size_t samples = GCodeProcessorResult::overhang_cells(overhang_profile); samples >= 2) {
+              const double last = double(samples - 1);
+              const double begin = std::clamp(start_fraction, 0.0, 1.0) * last;
+              const double end = std::clamp(end_fraction, 0.0, 1.0) * last;
+              const auto at = [&overhang_profile](size_t i) { return GCodeProcessorResult::overhang_run(overhang_profile, i)->percentage; };
+              // The cap stands for no lower edge within reach, not for a distance: between it and a measured sample, a
+              // chord end reads the nearer of the two instead of a blend. A wall clamped at ten widths reads the same
+              // cap, and stands for no one distance either.
+              const auto interpolate = [&at, samples](double position) {
+                  const size_t i = size_t(position);
+                  const size_t next = std::min(i + 1, samples - 1);
+                  const float here = at(i);
+                  const float there = at(next);
+                  if (here != there && std::max(here, there) >= MAX_OVERHANG_PERCENTAGE)
+                      return position - double(i) < 0.5 ? here : there;
+                  return here + float(position - i) * (there - here);
+              };
+              m_overhang_percentage = std::max(interpolate(begin), interpolate(end));
+              // The interior samples from..to, a run at a time.
+              const size_t from = size_t(std::ceil(begin));
+              const size_t to   = size_t(end);
+              for (auto run = GCodeProcessorResult::overhang_run(overhang_profile, from); from <= to; ++run) {
+                  m_overhang_percentage = std::max(m_overhang_percentage, run->percentage);
+                  if (run->end_cell > to)
+                      break;
+              }
+          }
           if (m_smooth_arc)
               m_smooth_arc->last_chord = !remaining_internal_g1_lines.has_value();
           process_G1(g1_axes, g1_feedrate, G1DiscretizationOrigin::G2G3, remaining_internal_g1_lines);
           if (m_smooth_arc)
               m_smooth_arc->first_chord = false;
+          m_overhang_percentage = fallback;
+          // The profile is overhang metadata once it colours an extrusion of this arc that the result keeps.
+          if (!overhang_profile.empty() && !m_result.moves.empty() && m_result.moves.back().gcode_id == m_line_id &&
+              m_result.moves.back().type == EMoveType::Extrude)
+              m_result.has_overhang_metadata = true;
     };
 
     if (m_flavor == gcfMarlinFirmware) {
@@ -6452,14 +6699,15 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
 
                 m_start_position = m_end_position; // this is required because we are skipping the call to process_gcode_line()
                 internal_only_g1_line(adjust_target(arc_target, prev_target), z_per_segment != 0.0, (i == 1) ? feedrate : std::nullopt,
-                    extrusion, segments - i);
+                    extrusion, double(i - 1) / segments, double(i) / segments, segments - i);
                 prev_target = arc_target;
             }
         }
 
         // Ensure last segment arrives at target location.
         m_start_position = m_end_position; // this is required because we are skipping the call to process_gcode_line()
-        internal_only_g1_line(adjust_target(end_position, prev_target), arc.delta_z() != 0.0, (segments == 1) ? feedrate : std::nullopt, extrusion);
+        internal_only_g1_line(adjust_target(end_position, prev_target), arc.delta_z() != 0.0, (segments == 1) ? feedrate : std::nullopt,
+            extrusion, double(segments - 1) / segments, 1.0);
     }
     else {
         // calculate arc segments
@@ -6519,13 +6767,14 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
 
             m_start_position = m_end_position; // this is required because we are skipping the call to process_gcode_line()
             internal_only_g1_line(adjust_target(arc_target, prev_target), z_per_segment != 0.0, (i == 1) ? feedrate : std::nullopt,
-                extrusion, segments - i);
+                extrusion, double(i - 1) / segments, double(i) / segments, segments - i);
             prev_target = arc_target;
         }
 
         // Ensure last segment arrives at target location.
         m_start_position = m_end_position; // this is required because we are skipping the call to process_gcode_line()
-        internal_only_g1_line(adjust_target(end_position, prev_target), arc.delta_z() != 0.0, (segments == 1) ? feedrate : std::nullopt, extrusion);
+        internal_only_g1_line(adjust_target(end_position, prev_target), arc.delta_z() != 0.0, (segments == 1) ? feedrate : std::nullopt,
+            extrusion, double(segments - 1) / segments, 1.0);
     }
 
     m_smooth_arc.reset();
@@ -7855,7 +8104,9 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
         std::max<unsigned int>(1, m_layer_id) - 1,
         internal_only,
         m_object_label_id,
-        m_print_z
+        m_print_z,
+        // Orca: Snapshot the active percentage on every move so libvgcode can split color spans.
+        measures_overhang(m_extrusion_role) ? m_overhang_percentage : NO_OVERHANG_PERCENTAGE
     });
 
     if (type == EMoveType::Seam) {

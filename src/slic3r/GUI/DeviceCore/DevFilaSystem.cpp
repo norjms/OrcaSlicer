@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
+#include "slic3r/GUI/DeviceCore/DevNozzleRack.h"
 #include <set>
 #include <utility>
 #include "DevFilaSystem.h"
@@ -39,8 +40,10 @@ static int _hex_digit_to_int(const char c) { return (c >= '0' && c <= '9') ? c -
 wxColour DevAmsTray::decode_color(const std::string &color)
 {
     std::array<int, 4> ret = {0, 0, 0, 0};
-    const char *       c   = color.data();
-    if (color.size() == 8) {
+    // The printer sends "RRGGBBAA"; colours picked in the send dialog are stored as "#RRGGBBAA".
+    const size_t       skip = (!color.empty() && color[0] == '#') ? 1 : 0;
+    const char *       c    = color.data() + skip;
+    if (color.size() - skip == 8) {
         for (size_t j = 0; j < 4; ++j) {
             int digit1 = _hex_digit_to_int(*c++);
             int digit2 = _hex_digit_to_int(*c++);
@@ -85,6 +88,7 @@ void DevAmsTray::reset()
     is_bbl              = false;
     hold_count          = 0;
     remain              = 0;
+    is_remain_measured  = false;
 }
 
 
@@ -94,6 +98,11 @@ bool DevAmsTray::is_tray_info_ready() const
     if (m_fila_type.empty()) return false;
     //if (setting_id.empty()) return false;
     return true;
+}
+
+bool DevAmsTray::is_remain_known() const
+{
+    return (is_remain_measured || DevFilaSystem::IsBBL_Filament(tag_uid)) && remain >= 0 && remain <= 100;
 }
 
 bool DevAmsTray::is_unset_third_filament() const
@@ -167,7 +176,7 @@ static std::unordered_map<int, wxString> s_ams_display_formats = {
     {DevAms::N3F,      "AMS 2 PRO-%d"},
     {DevAms::N3S,      "AMS HT-%d"},
     {DevAms::ZMULTI_A, "AMS-3H"},
-    {DevAms::ZMULTI_B, "AMS-B"}
+    {DevAms::ZMULTI_B, "AMS-3P"}
 };
 
 wxString DevAms::GetDisplayName() const
@@ -208,7 +217,7 @@ wxString DevAms::GetDisplayName() const
     }
 
     if (!ams_display_format.Contains("%")) {
-        return ams_display_format; // e.g. "AMS-3H" / "AMS-B" carry no index
+        return ams_display_format; // e.g. "AMS-3H" / "AMS-3P" carry no index
     }
     return wxString::Format(ams_display_format, loc);
 }
@@ -550,6 +559,7 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                     /*ams info*/
                     std::set<int> binded_extruder_set;
                     std::optional<DevFilaSwitch::SwitchPos> binded_switcher_pos;
+                    bool rack_connected = false; // see DevAms::IsRackConnected()
                     if (it->contains("info")) {
                         const std::string& info = (*it)["info"].get<std::string>();
                         type_id = DevUtil::get_flag_bits(info, 0, 4);
@@ -570,9 +580,20 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                             // single-extruder id so legacy GetExtruderId() consumers keep a valid value
                             // while switch-aware code reads the binding set instead.
                             extuder_id = MAIN_EXTRUDER_ID;
-                        } else if (extuder_id == 0xE && (type_id == DevAms::ZMULTI_A || type_id == DevAms::ZMULTI_B)) {
-                            // Rack AMS (H3C AMS-3H / AMS-B) reports extruder 0xE; Bambu Studio binds it to the
-                            // main extruder, so it is kept instead of being dropped as uninitialized below.
+                        } else if ((extuder_id == 0xE || extuder_id == MAIN_EXTRUDER_ID) &&
+                                   (type_id == DevAms::ZMULTI_A || type_id == DevAms::ZMULTI_B)) {
+                            // Rack AMS (AMS-3H / AMS-3P). The H3C and P3C report extruder 0 for it. One reporting 0xE
+                            // is bound to the main extruder, as in Bambu Studio, instead of being dropped as
+                            // uninitialized below. The rack type isn't checked: it is parsed after the AMS.
+                            binded_extruder_set = { MAIN_EXTRUDER_ID };
+                            extuder_id = MAIN_EXTRUDER_ID;
+                            rack_connected = true;
+                        } else if (extuder_id == 0xE && obj->GetNozzleSystem() && obj->GetNozzleSystem()->GetNozzleRack() &&
+                                   obj->GetNozzleSystem()->GetNozzleRack()->IsDirectConnectedRack()) {
+                            // Any other unit reporting extruder 0xE on a printer with a direct-connected rack (an
+                            // AMS 2 Pro or AMS HT) is bound to the main extruder too, as in Bambu Studio. It isn't
+                            // the rack's own AMS: Studio feeds hotends from it through each hotend's bind_ams list
+                            // (DevAmsTray::get_nozzle_addr_id()), not by slot index, so it isn't rack-connected.
                             binded_extruder_set = { MAIN_EXTRUDER_ID };
                             extuder_id = MAIN_EXTRUDER_ID;
                         } else if (extuder_id != 0xE) {
@@ -629,6 +650,7 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                     // the track position stays empty.
                     curr_ams->m_binded_extruder_set = binded_extruder_set;
                     curr_ams->m_binded_switcher_pos = binded_switcher_pos;
+                    curr_ams->m_rack_connected = rack_connected;
 
 
                     /*set ams exist flag*/
@@ -649,7 +671,7 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                             }
                             else if (type_id == DevAms::ZMULTI_A || type_id == DevAms::ZMULTI_B)
                             {
-                                // Rack AMS: AMS-3H exist flag at bit 13, AMS-B at bit 14 (Bambu Studio DevAms::IsExist).
+                                // Rack AMS: AMS-3H exist flag at bit 13, AMS-3P at bit 14 (Bambu Studio DevAms::IsExist).
                                 curr_ams->m_exist = DevUtil::get_flag_bits(obj->ams_exist_bits, type_id == DevAms::ZMULTI_A ? 13 : 14);
                             }
                             else
@@ -732,7 +754,7 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                         }
                     }
 
-                    // H3C_DATA_LAYER: zone_info (Bambu Studio DevFilaSystemParser, DevFilaSystem.cpp 1560-1630)
+                    // zone_info (Bambu Studio DevFilaSystemParser, DevFilaSystem.cpp 1560-1630)
                     curr_ams->m_zones.clear();
                     if (it->contains("zone_info") && (*it)["zone_info"].is_array()) {
                         for (const auto& j_zone : (*it)["zone_info"]) {
@@ -918,6 +940,7 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                             {
                                 curr_tray->remain = -1;
                             }
+                            curr_tray->is_remain_measured = tray_it->value("remain_measured", false);
                             // The tray objects are reused across status updates. Reset this
                             // state when a previously empty slot receives a filament again.
                             curr_tray->is_slot_placeholder = tray_it->contains("tray_slot_placeholder");
@@ -941,7 +964,7 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                                     }
                                     else if (type_id == DevAms::ZMULTI_A || type_id == DevAms::ZMULTI_B)
                                     {
-                                        // Rack AMS: bit 28+slot (AMS-3H) / 37+slot (AMS-B), Bambu Studio DevAms::GetTrayId.
+                                        // Rack AMS: bit 28+slot (AMS-3H) / 37+slot (AMS-3P), Bambu Studio DevAms::GetTrayId.
                                         curr_tray->is_exists = DevUtil::get_flag_bits(obj->tray_exist_bits, curr_ams->GetTrayId(tray_id_int));
                                     }
                                     else
@@ -1160,7 +1183,6 @@ void DevFilaSystemParser::ParseAgentFilament(const json& data, MachineObject* ob
     }
 }
 
-// H3C_DATA_LAYER
 const DevAms::DevAmsZone* DevAms::FindZoneBySlot(int slot_id) const
 {
     for (const auto& [id, zone] : m_zones) {

@@ -30,6 +30,7 @@
 #include <ostream>
 #include "ExPolygon.hpp"
 #include "Layer.hpp"
+#include "LaneLayout.hpp"
 #include "FilamentGroup.hpp"
 #include <memory>
 #include "FilamentGroupUtils.hpp"
@@ -69,6 +70,7 @@
 #include "Geometry/ConvexHull.hpp"
 #include "I18N.hpp"
 #include "LifecycleEvents.hpp"
+#include "MachineTopology.hpp"
 #include "ParallelForFirstError.hpp"
 #include "ShortestPath.hpp"
 #include "Thread.hpp"
@@ -184,8 +186,8 @@ static std::optional<BedExclusionCollision> colliding_bed_exclusion(
         return BedExclusionCollision{ 0, false };
 
     const bool automatic = is_auto_filament_map_mode(print.get_filament_map_mode());
-    if (automatic && print.is_BBL_printer()) {
-        // Bambu automatic grouping owns the concrete filament assignment and
+    if (automatic && print.filament_map_assigns_tools()) {
+        // The slicer's automatic grouping owns the concrete filament assignment and
         // the config starts with a non-authoritative [1, 1, ...] seed. Its
         // geometric-unprintable input steers individual filaments away from
         // colliding nozzles; validation only blocks an object when no nozzle
@@ -206,7 +208,7 @@ static std::optional<BedExclusionCollision> colliding_bed_exclusion(
         print.config().filament_is_mixed.values, print.config().filament_mixed_components.values);
     for (const unsigned int filament_id : filament_ids) {
         const int resolved_extruder = bed_exclusion_extruder_for_filament(
-            filament_id, print.get_filament_maps(), print.get_filament_map_mode(), print.is_BBL_printer(),
+            filament_id, print.get_filament_maps(), print.get_filament_map_mode(), print.filament_map_assigns_tools(),
             true, regions_by_extruder.size());
         if (resolved_extruder < 0)
             continue;
@@ -279,7 +281,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "gcode_remap_z",
         // Machine-frame transform (derived from belt tilt; only affects G-code output).
         "belt_frame_tilt_decouple", "belt_frame_tilt_angle",
-        // Only inflates the GUI bed volume, like printable_area.
+        // Only opens an edge of the bed containment checks, which include the G-code bed check, like printable_area.
         "belt_printer_infinite_y",
         //BBS
         "additional_cooling_fan_speed",
@@ -410,6 +412,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "gcode_label_objects", 
         "exclude_object",
         "exclude_object_tolerance",
+        "gcode_overhangs",
         "support_material_interface_fan_speed",
         "internal_bridge_fan_speed", // ORCA: Add support for separate internal bridge fan speed control
         "ironing_fan_speed",
@@ -564,6 +567,10 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "prime_tower_brim_width"
             || opt_key == "wipe_tower_type"
             || opt_key == "prime_tower_skip_points"
+            || opt_key == "prime_tower_line_width"
+            || opt_key == "prime_tower_feedrate_factor"
+            || opt_key == "prime_tower_line_ironing"
+            || opt_key == "filament_prime_tower_speed_factor_curve"
             || opt_key == "prime_tower_flat_ironing"
             || opt_key == "enable_tower_interface_features"
             || opt_key == "first_layer_print_sequence"
@@ -572,10 +579,12 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "toolchange_ordering"
             || opt_key == "toolchange_cyclic_order"
             || opt_key == "toolchange_cyclic_first_layer"
+            || opt_key == "toolchange_cyclic_reduce_purge"
             || opt_key == "extruder_ams_count"
             || opt_key == "extruder_nozzle_stats"
             || opt_key == "filament_map_mode"
             || opt_key == "filament_map"
+            || opt_key == "lane_feeds"
             || opt_key == "filament_nozzle_map"
             || opt_key == "filament_volume_map"
             || opt_key == "filament_adhesiveness_category"
@@ -1081,7 +1090,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
                 if (exclusion_collision.has_value()) {
                     const std::string collision_message = !exclusion_collision->collision_volume ?
                         (boost::format(L("%1% is too close to exclusion area. There may be collisions when printing.")) % instance.model_instance->get_object()->name).str() :
-                        is_auto_filament_map_mode(print.get_filament_map_mode()) && print.is_BBL_printer() ?
+                        is_auto_filament_map_mode(print.get_filament_map_mode()) && print.filament_map_assigns_tools() ?
                             // TRN %1% is the object name.
                             (boost::format(L("%1% intersects collision volumes for every available extruder.")) % instance.model_instance->get_object()->name).str() :
                             // TRN %1% is the object name, %2% the extruder number counted from 1.
@@ -1773,7 +1782,7 @@ static StringObjectException layered_print_cleareance_valid(const Print &print, 
                 print, *inst->print_object, *inst->model_instance, exclusion_volumes); exclusion_collision.has_value()) {
             const std::string message = !exclusion_collision->collision_volume ?
                 (boost::format(L("%1% is too close to exclusion area. There may be collisions when printing.")) % inst->model_instance->get_object()->name).str() :
-                is_auto_filament_map_mode(print.get_filament_map_mode()) && print.is_BBL_printer() ?
+                is_auto_filament_map_mode(print.get_filament_map_mode()) && print.filament_map_assigns_tools() ?
                     (boost::format(L("%1% intersects collision volumes for every available extruder.")) % inst->model_instance->get_object()->name).str() :
                     (boost::format(L("%1% intersects a collision volume for extruder %2%.")) % inst->model_instance->get_object()->name % (exclusion_collision->extruder_id + 1)).str();
             return {message + "\n", inst->model_instance};
@@ -1855,8 +1864,12 @@ static StringObjectException layered_print_cleareance_valid(const Print &print, 
         tower_polys_estimated = offset(base, float(scale_(brim_width)));
     }
     // Object proximity stays a body-only warning: brim near-misses would newly warn on
-    // many setups that print fine.
-    if (!intersection(convex_hulls_other, convex_hulls_temp).empty()) {
+    // many setups that print fine. The side scrape takes the nozzle outside the tower wall, so the
+    // body grows by that margin here.
+    const double side_scrape_margin = prime_tower_side_scrape_margin(config);
+    const Polygons tower_polys_scraped = side_scrape_margin > 0. ? offset(convex_hulls_temp, float(scale_(side_scrape_margin))) :
+                                                                   convex_hulls_temp;
+    if (!intersection(convex_hulls_other, tower_polys_scraped).empty()) {
         if (warning) {
             warning->string += L("Prime tower is too close to others, and collisions may be caused.\n");
         }
@@ -2272,14 +2285,30 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
     if (extruders.empty())
         return { L("No extrusions under current settings.") };
 
-    // Orca: on a printer that addresses a filament slot as a physical tool, a used slot past the
-    // configured tool count can emit a tool the machine does not have. Warn without blocking.
-    // Bambu Lab and single-extruder multi-material printers map several filaments onto a nozzle.
-    const size_t tool_count = nozzles;
-    if (!this->is_BBL_printer() && !m_config.single_extruder_multi_material.value) {
-        // extruders includes the wipe tower. Add plate tool changes that match ToolOrdering's mode,
-        // sequence and index conditions, then expand mixed slots. Layers do not exist yet here, so
-        // a change stored above the final printed layer can still be included.
+    // A lane_feeds list that does not parse gives the topology no unit, so it is an error.
+    const std::string &lane_feeds_text = m_config.lane_feeds.value;
+    if (reads_lane_feeds(m_config, m_reported_capabilities ? &*m_reported_capabilities : nullptr) &&
+        lane_feeds_text.find_first_not_of(" \t\r\n") != std::string::npos) {
+        std::vector<int> tool_positions;
+        for (const MachineTopology::Tool &tool : this->topology()->tools)
+            tool_positions.push_back(tool.nozzle_positions);
+        if (parse_lane_feed_list(lane_feeds_text, tool_positions).empty()) {
+            StringObjectException err;
+            // TRN %1% is the number of toolheads and %2% is the largest number of entries. 1:2 is an example of a toolhead
+            // and a position on it, not a placeholder.
+            err.string  = Slic3r::format(L("\"Toolhead each lane feeds\" must be a comma-separated list with one entry per lane. "
+                                           "Each entry is a toolhead number from 1 to %1%. An entry for a toolhead that holds several nozzles can add a colon "
+                                           "and a position on that toolhead, such as 1:2. The number of entries cannot be more than %2%."),
+                                         nozzles, MAXIMUM_EXTRUDER_NUMBER);
+            err.opt_key = "lane_feeds";
+            return err;
+        }
+    }
+
+    // extruders includes the wipe tower. Add plate tool changes that match ToolOrdering's mode,
+    // sequence and index conditions, then expand mixed slots. Layers do not exist yet here, so
+    // a change stored above the final printed layer can still be included.
+    auto used_filaments = [this, &extruders]() {
         std::vector<unsigned int> used = extruders;
         const unsigned int         num_filaments = unsigned(m_config.filament_diameter.size());
         const CustomGCode::Info    custom_gcodes = m_model.get_curr_plate_custom_gcodes();
@@ -2296,10 +2325,36 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                 used.push_back(unsigned(item.extruder - 1));
             }
         }
-        used = expand_mixed_filaments(used, m_config.filament_is_mixed.values, m_config.filament_mixed_components.values);
+        return expand_mixed_filaments(used, m_config.filament_is_mixed.values, m_config.filament_mixed_components.values);
+    };
 
+    // Toolhead (1-based) of each filament, when the printer lists the toolhead each lane feeds.
+    const std::vector<int> filament_toolheads = configured_lane_feeds(m_config);
+    const size_t           tool_count         = nozzles;
+    if (!filament_toolheads.empty()) {
+        std::vector<int> used_filaments_per_toolhead(tool_count, 0);
+        for (unsigned int slot : used_filaments()) {
+            if (slot >= filament_toolheads.size()) {
+                StringObjectException err;
+                // TRN %1% is the filament number as shown in the filament list, starting from 1.
+                err.string  = Slic3r::format(L("Filament %1% has no toolhead in \"Toolhead each lane feeds\"."), slot + 1);
+                err.opt_key = "lane_feeds";
+                return err;
+            }
+            ++used_filaments_per_toolhead[filament_toolheads[slot] - 1];
+        }
+        if (this->has_wipe_tower() &&
+            std::any_of(used_filaments_per_toolhead.begin(), used_filaments_per_toolhead.end(), [](int count) { return count > 1; }))
+            warn(L("The prime tower does not use the flushing volumes when a toolhead changes filament. "
+                   "It only primes, so the filament change itself has to purge the previous filament."),
+                 "lane_feeds");
+    } else if (!this->filament_map_assigns_tools() && !m_config.single_extruder_multi_material.value) {
+        // Orca: on a printer that addresses a filament slot as a physical tool, a used slot past the
+        // configured tool count can emit a tool the machine does not have. Warn without blocking.
+        // Printers whose filament_map assigns the extruders, and single-extruder multi-material printers,
+        // map several filaments onto a nozzle.
         std::vector<unsigned int> missing;
-        for (unsigned int slot : used)
+        for (unsigned int slot : used_filaments())
             if (slot >= tool_count)
                 missing.push_back(slot + 1);
         std::sort(missing.begin(), missing.end());
@@ -2319,7 +2374,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 
     // Mixed nozzle sizes: every size a filament asks for needs a hotend of that size in the rack.
     if (multi_nozzle_diameter_mode_enabled(m_full_print_config)) {
-        const std::vector<double> missing = MultiNozzleUtils::missing_rack_nozzle_diameters(m_config, extruders);
+        const std::vector<double> missing = MultiNozzleUtils::missing_rack_nozzle_diameters(*this->topology(), m_config, extruders);
         if (!missing.empty()) {
             std::string sizes;
             for (double d : missing)
@@ -3039,7 +3094,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
             for (const PrintRegion &region : object->all_regions()) {
                 const auto &bridge_width_opt = region.config().bridge_line_width;
                 for (FlowRole bridge_role : { frPerimeter, frInfill, frSolidInfill, frTopSolidInfill }) {
-                    const double nozzle_diameter = nozzle_diameter_for_filament(m_config, region.extruder(bridge_role), this->is_BBL_printer());
+                    const double nozzle_diameter = nozzle_diameter_for_filament(m_config, region.extruder(bridge_role), this->filament_map_assigns_tools());
                     const double bridge_width    = bridge_width_opt.get_abs_value(nozzle_diameter);
                     if (bridge_width <= 0.)
                         continue;
@@ -3337,6 +3392,16 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         if (!motion_warning.string.empty())
             add_warning(motion_warning);
     }
+    for (const PrintObject *object : m_objects)
+        for (size_t region_id = 0; region_id < object->num_printing_regions(); ++ region_id) {
+            const PrintRegionConfig &config = object->printing_region(region_id).config();
+            if (config.counterbore_hole_bridging == chbBridges && (config.bridge_pattern == ipContourConcentric || config.bridge_pattern == ipSpiralInset)) {
+                warn(L("Partially bridged counterbore holes do not print well with the Contour Concentric and Spiral Inset external bridge patterns in most cases: "
+                       "the loops run along the open side of each strip and leave small gaps. Auto, Rectilinear or One-way Rectilinear suit them better."),
+                     "bridge_pattern", object);
+                break;
+            }
+        }
     if (!this->has_same_shrinkage_compensations())
         warn(L("Filament shrinkage will not be used because filament shrinkage for the used filaments does not match."));
     return {};
@@ -3422,7 +3487,7 @@ Flow Print::brim_flow() const
         frPerimeter,
         // Flow::new_from_config_width takes care of the percent to value substitution
 		width,
-        (float)nozzle_diameter_for_filament(m_config, brim_filament > 0 ? brim_filament : m_print_regions.front()->config().outer_wall_filament_id.value, this->is_BBL_printer()),
+        (float)nozzle_diameter_for_filament(m_config, brim_filament > 0 ? brim_filament : m_print_regions.front()->config().outer_wall_filament_id.value, this->filament_map_assigns_tools()),
 		(float)this->skirt_first_layer_height());
 }
 
@@ -3436,7 +3501,7 @@ Flow Print::brim_flow(const PrintObject &object) const
     if (width.value <= 0)
         width = object.config().line_width;
     const int    brim_filament = object.config().brim_filament_id.value > 0 ? object.config().brim_filament_id.value : object.object_brim_filament;
-    const float  nozzle        = float(nozzle_diameter_for_filament(m_config, brim_filament, this->is_BBL_printer()));
+    const float  nozzle        = float(nozzle_diameter_for_filament(m_config, brim_filament, this->filament_map_assigns_tools()));
     // The brim lies on the bed, so a brim printed at a merged band top is as tall as that band. A band taller than
     // the nozzle can print would end up with a negative spacing.
     const float  height        = std::min(float(object.object_brim_print_z), float(adaptive_layer_height_range(nozzle).max_height));
@@ -3451,7 +3516,7 @@ Flow Print::skirt_flow_for_filament(unsigned int filament_id) const
     if (width.value <= 0)
         width = m_objects.empty() ? m_config.initial_layer_line_width : m_objects.front()->config().line_width;
     return Flow::new_from_config_width(frPerimeter, Flow::width_for_nozzle(width, m_full_print_config),
-        float(nozzle_diameter_for_filament(m_config, int(filament_id), this->is_BBL_printer())), float(this->skirt_first_layer_height()));
+        float(nozzle_diameter_for_filament(m_config, int(filament_id), this->filament_map_assigns_tools())), float(this->skirt_first_layer_height()));
 }
 
 Flow Print::skirt_flow() const
@@ -3472,7 +3537,7 @@ Flow Print::skirt_flow() const
         // Flow::new_from_config_width takes care of the percent to value substitution
         width,
         // ORCA: resolve the actual nozzle the support filament is printed with (dual-nozzle printers).
-        (float)nozzle_diameter_for_filament(m_config, m_objects.empty() ? 0 : m_objects.front()->config().support_filament, this->is_BBL_printer()),
+        (float)nozzle_diameter_for_filament(m_config, m_objects.empty() ? 0 : m_objects.front()->config().support_filament, this->filament_map_assigns_tools()),
         (float)this->skirt_first_layer_height());
 }
 
@@ -3678,6 +3743,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": this=%1%, enter, use_cache=%2%, object size=%3%")%this%use_cache%m_objects.size();
     if (m_objects.empty())
         return;
+    m_map_assigns_tools_sliced = this->filament_map_assigns_tools();
 
     // Belt purge prism: _plan_belt_purge() (psWipeTower) truncates the prism's
     // layers and drops its unclaimed fills, stashing both so a replan can undo
@@ -4027,6 +4093,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
         m_wipe_tower_data.clear();
         m_tool_ordering.clear();
+        m_lane_layout_advice.reset();
         // Orca: _make_wipe_tower() sets it up only for a tower it generates, so none is left from an earlier
         // slicing of the plate, nor uninitialized when the plate turns out to change no filament.
         m_fake_wipe_tower = FakeWipeTower();
@@ -4044,6 +4111,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 throw Slic3r::SlicingError(L("The print is empty. The model is not printable with current print settings."));
 
         }
+        m_lane_layout_advice = Slic3r::lane_layout_advice(*this);
         this->set_done(psWipeTower);
         if (m_pipeline_plugin_active) run_pipeline_hook(SlicingPipelineStepPlugin::psWipeTower, nullptr);
     }
@@ -4880,7 +4948,7 @@ void Print::_make_skirt()
                         const std::vector<unsigned int> object_extruders = object->object_extruders();
                         filament = object_extruders.empty() ? 0 : object_extruders.front() + 1;
                     }
-                    const double nozzle = filament > 0 ? nozzle_diameter_for_filament(m_config, int(filament), this->is_BBL_printer()) : 0.;
+                    const double nozzle = filament > 0 ? nozzle_diameter_for_filament(m_config, int(filament), this->filament_map_assigns_tools()) : 0.;
                     if (nozzle < EPSILON || (group_filament != 0 && std::abs(nozzle - group_nozzle) > EPSILON)) {
                         uniform = false;
                         break;
@@ -5390,16 +5458,59 @@ std::vector<std::set<int>> Print::get_physical_unprintable_filaments(const std::
     if (extruder_num < 2)
         return physical_unprintables;
 
-    auto get_unprintable_extruder_id = [&](unsigned int filament_idx) -> int {
-        // filament_printable may be shorter than the filament count; get_at() clamps.
-        int status = m_config.filament_printable.get_at(filament_idx);
-        // An int has bits for the first 32 extruders only.
-        for (int i = 0; i < std::min(extruder_num, 32); ++i) {
-            if (!(status >> i & 1)) {
-                return i;
+    // A filament's line widths come from the diameter nozzle_diameter_for_filament() gives it before grouping, so
+    // grouping may only move it to a tool with a nozzle of that diameter.
+    const std::shared_ptr<const MachineTopology> topology = this->topology();
+    const bool assigns_tools  = this->filament_map_assigns_tools();
+    const bool keeps_diameter = assigns_tools;
+    auto tool_has_diameter = [&](int tool, double diameter) {
+        bool listed = false;
+        for (const MachineTopology::Nozzle &nozzle : topology->nozzles)
+            if (nozzle.tool == tool && nozzle.installed) {
+                if (is_approx(nozzle.diameter, diameter))
+                    return true;
+                listed = true;
             }
+        return !listed && is_approx(m_config.nozzle_diameter.get_at(tool), diameter);
+    };
+
+    // The tools the objects' positions bar each filament from, which the grouping adds to these limits.
+    std::vector<std::set<int>> geometric_unprintables = m_geometric_unprintable_filaments;
+    if (has_any_mixed_filament(m_config.filament_is_mixed.values))
+        expand_mixed_slots_in_unprintables(geometric_unprintables, m_config.filament_is_mixed.values, m_config.filament_mixed_components.values);
+    auto geometrically_barred = [&geometric_unprintables](int tool, unsigned int filament_idx) {
+        return size_t(tool) < geometric_unprintables.size() && geometric_unprintables[size_t(tool)].count(int(filament_idx)) != 0;
+    };
+
+    // The extruders a filament may not print on; filament_printable may be shorter than the filament count, and
+    // get_at() clamps. A filament barred from every extruder keeps its first limit only.
+    auto get_unprintable_extruder_ids = [&](unsigned int filament_idx) {
+        const int    status   = m_config.filament_printable.get_at(filament_idx);
+        const double diameter = keeps_diameter ? nozzle_diameter_for_filament(m_config, int(filament_idx) + 1, assigns_tools) : 0.;
+        auto barred_extruders = [&](bool by_diameter) {
+            std::vector<int> barred;
+            for (int i = 0; i < extruder_num; ++i)
+                if (!filament_printable_on_extruder(status, i) || (by_diameter && !tool_has_diameter(i, diameter)))
+                    barred.emplace_back(i);
+            return barred;
+        };
+        auto leaves_a_tool = [&](const std::vector<int> &barred) {
+            for (int i = 0; i < extruder_num; ++i)
+                if (std::find(barred.begin(), barred.end(), i) == barred.end() && !geometrically_barred(i, filament_idx))
+                    return true;
+            return false;
+        };
+        std::vector<int> barred = barred_extruders(keeps_diameter);
+        // Where the objects' positions bar every tool of the filament's diameter, the diameter limit is dropped if another
+        // tool remains, and the filament prints there with the line widths of the diameter it was sliced with.
+        if (keeps_diameter && !leaves_a_tool(barred)) {
+            std::vector<int> without_diameter = barred_extruders(false);
+            if (leaves_a_tool(without_diameter))
+                barred = std::move(without_diameter);
         }
-        return -1;
+        if (barred.size() == size_t(extruder_num))
+            barred.resize(1);
+        return barred;
     };
 
 
@@ -5409,12 +5520,9 @@ std::vector<std::set<int>> Print::get_physical_unprintable_filaments(const std::
             tpu_filaments.insert(f);
     }
 
-    for (auto f : used_filaments) {
-        int extruder_id = get_unprintable_extruder_id(f);
-        if (extruder_id == -1)
-            continue;
-        physical_unprintables[extruder_id].insert(f);
-    }
+    for (auto f : used_filaments)
+        for (int extruder_id : get_unprintable_extruder_ids(f))
+            physical_unprintables[extruder_id].insert(f);
 
     return physical_unprintables;
 }
@@ -5536,7 +5644,9 @@ bool Print::is_dynamic_group_reorder() const
 {
     const auto *opt     = m_full_print_config.option<ConfigOptionBool>("enable_filament_dynamic_map");
     const bool  enabled = opt && opt->value;
-    if (!enabled || m_config.filament_map_mode != FilamentMapMode::fmmAutoForFlush || m_config.nozzle_diameter.size() <= 1)
+    // The per-layer regroup is written for Bambu's two-extruder printers.
+    if (!enabled || !is_BBL_printer() || m_config.filament_map_mode != FilamentMapMode::fmmAutoForFlush ||
+        m_config.nozzle_diameter.size() != 2)
         return false;
 
     // Dynamic regrouping and mixed-color slots are incompatible: a mixed slot is resolved to
@@ -6323,6 +6433,9 @@ void Print::reload_gcode_moves(GCodeProcessorResult* result) const
     std::lock_guard<std::mutex> lock(result->result_mutex);
     result->moves      = std::move(reloaded.moves);
     result->lines_ends = std::move(reloaded.lines_ends);
+    // The moves' profile ids index the edited file's line profiles, and the script may have removed the metadata.
+    result->overhang_line_profiles = std::move(reloaded.overhang_line_profiles);
+    result->has_overhang_metadata  = reloaded.has_overhang_metadata;
 }
 
 int Print::object_skirt_loops(const Polygon *hull) const
@@ -6578,6 +6691,7 @@ const std::string PrintStatistics::TotalFilamentUsedWipeTowerValueMask = "; tota
 //extrusions
 #define JSON_EXTRUSION_ENTITY_TYPE             "entity_type"
 #define JSON_EXTRUSION_NO_SORT                 "no_sort"
+#define JSON_EXTRUSION_PRINT_BEFORE_WALLS      "print_before_walls"
 #define JSON_EXTRUSION_PATHS                   "paths"
 #define JSON_EXTRUSION_ENTITIES                "entities"
 #define JSON_EXTRUSION_TYPE_PATH               "path"
@@ -6731,6 +6845,7 @@ static bool convert_extrusion_to_json(json& entity_json, json& entity_paths_json
     else {
         //recursive collections
         entity_json[JSON_EXTRUSION_NO_SORT] = collection->no_sort;
+        entity_json[JSON_EXTRUSION_PRINT_BEFORE_WALLS] = collection->print_before_walls;
         for (const ExtrusionEntity* recursive_extrusion_entity : collection->entities) {
             json recursive_entity_json, recursive_entity_paths_json = json::array();
             bool ret = convert_extrusion_to_json(recursive_entity_json, recursive_entity_paths_json, recursive_extrusion_entity);
@@ -7013,6 +7128,7 @@ static bool convert_extrusion_from_json(const json& entity_json, ExtrusionEntity
             return false;
         }
         collection->no_sort = entity_json[JSON_EXTRUSION_NO_SORT];
+        collection->print_before_walls = entity_json.value(JSON_EXTRUSION_PRINT_BEFORE_WALLS, false);
         int entities_count = entity_json[JSON_EXTRUSION_ENTITIES].size();
         for (int entity_index = 0; entity_index < entities_count; entity_index++)
         {

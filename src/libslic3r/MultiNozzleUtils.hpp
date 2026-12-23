@@ -3,6 +3,7 @@
 
 #include <string>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <map>
 #include <optional>
@@ -24,6 +25,8 @@
 
 namespace Slic3r {
 struct FilamentInfo; // Slic3r::FilamentInfo (ProjectTask.hpp) — consumed by StaticNozzleGroupResult / the 3mf reader
+struct MachineTopology;
+namespace FilamentGroupUtils { struct NozzleLoadedFilamentInfo; }
 namespace MultiNozzleUtils {
 
 // Information about a single logical nozzle.
@@ -286,16 +289,34 @@ FilamentChangeSimResult simulate_filament_change_time(
 void normalize_nozzle_map_per_layer(std::vector<std::vector<int>>&                layer_filament_nozzle_maps,
                                     const std::vector<std::vector<unsigned int>>& layer_filaments);
 std::vector<NozzleInfo> build_nozzle_list(std::vector<NozzleGroupInfo> info);
-
-// The nozzle list from the per-slot rack keys (extruder_nozzle_count / _volume_type / _diameter / _slot),
-// one entry per physical slot so group_id == index == physical slot; empty slots are placeholders with
-// installed == false. Returns an empty list unless the keys were explicitly provided and are
-// consistent (slot ids present, or a diameter for each of at least two nozzles), so printers without
-// per-slot data keep the per-type grouping. Ported from BambuStudio.
-std::vector<NozzleInfo> build_nozzle_list_from_extruder_nozzles(const PrintConfig &print_config);
-// The nozzle sizes the given filaments (0-based) were set to that no installed hotend of the per-slot
-// rack has, smallest first. Empty when the config holds no per-slot rack.
-std::vector<double> missing_rack_nozzle_diameters(const PrintConfig &print_config, const std::vector<unsigned int> &filament_ids);
+// Lists a topology's nozzles in topology order up to each tool's last installed one, so group_id is the index and
+// extruder_id the tool, with installed false for an empty position.
+std::vector<NozzleInfo> build_nozzle_list(const MachineTopology &topology);
+// The nozzle sizes the given filaments (0-based) were set to that no installed nozzle of the topology has, smallest
+// first.
+std::vector<double> missing_rack_nozzle_diameters(const MachineTopology &topology, const PrintConfig &print_config, const std::vector<unsigned int> &filament_ids);
+// Hotend racks: how many filaments each hotend of a nozzle list built from the topology can hold in one print, one
+// entry per list entry. A hotend holds one filament for every lane that feeds it (an AMS on that hotend, the lanes in
+// lane_feeds or the lanes a printer reports), and at least one; an empty position holds none.
+std::vector<int> rack_hotend_capacities(const MachineTopology &topology, const std::vector<NozzleInfo> &nozzle_list);
+// The address (the topology's addr_id) of each entry of a nozzle list built from the topology, -1 for an entry the
+// topology has no nozzle for, such as a virtual hotend.
+std::vector<int> nozzle_addr_ids(const MachineTopology &topology, const std::vector<NozzleInfo> &nozzle_list);
+// Hotend racks: the loaded filaments a printer reports by hotend address (nozzle_id is the addr_id on the rack's one
+// toolhead), with nozzle_id turned into the group_id of that hotend in nozzle_list. A filament reported at an address
+// the list has no hotend for is left out.
+std::vector<FilamentGroupUtils::NozzleLoadedFilamentInfo> rack_loaded_filaments_by_group(
+    const MachineTopology &topology, const std::vector<NozzleInfo> &nozzle_list,
+    const std::vector<FilamentGroupUtils::NozzleLoadedFilamentInfo> &loaded_by_addr);
+// Hotend racks: adds virtual hotends (copies of a real hotend of the size a filament needs, Standard ones of
+// default_diameter for filaments with no size) to nozzle_list until the used filaments fit, and returns each
+// hotend's capacity by group_id. A virtual hotend holds one filament. selected_nozzle_diameters is indexed by
+// filament, in the format of NozzleInfo::diameter. Ported from Bambu Studio.
+std::vector<int> add_virtual_rack_hotends(const MachineTopology            &topology,
+                                          std::vector<NozzleInfo>          &nozzle_list,
+                                          const std::vector<unsigned int>  &used_filaments,
+                                          const std::vector<std::string>   &selected_nozzle_diameters,
+                                          const std::string                &default_diameter);
 // The filament_diameter_map entries in the format of NozzleInfo::diameter (format_diameter_to_str), so the
 // grouping can compare them with the nozzle list: the filament list and the printer sync store "0.60",
 // the nozzle list holds "0.6". Empty entries (no size chosen) and multi-size entries ("0.4;0.6") stay as is.
@@ -313,6 +334,10 @@ struct ReportedRackHotend
 // takes the first vacant position. The toolhead's hotend wins a position a rack hotend also claims.
 // Same placement as Bambu Studio's placed_nozzles().
 std::vector<int> place_rack_hotends(const std::vector<ReportedRackHotend> &hotends, int slot_count);
+// Whether the printer reports the hotend with this id as present: bit `id` of the "exist" mask in the
+// printer's nozzle report, as Bambu Studio reads it for DevNozzle::IsExist(). A hotend pulled from
+// its dock stays in the report with its bit cleared. Ids the mask cannot hold count as present.
+bool reported_hotend_present(uint64_t exist_bits, int id);
 std::vector<NozzleInfo> build_nozzle_list(double diameter, const std::vector<int>& filament_nozzle_map,
                                           const std::vector<int>& filament_volume_map, const std::vector<int>& filament_map);
 // Load nozzle infos from a gcode.3mf, handling backward compatibility with older 3mf that did not

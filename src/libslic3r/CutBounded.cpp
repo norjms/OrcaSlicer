@@ -1,18 +1,26 @@
 #include "CutBounded.hpp"
 
 #include "ClipperUtils.hpp"
+#include "CutUtils.hpp"
+#include "ExPolygon.hpp"
 #include "Geometry.hpp"
 #include "Model.hpp"
+#include "Point.hpp"
+#include "Polygon.hpp"
 #include "TriangleMesh.hpp"
+#include "libslic3r.h"
 
 #include <boost/log/trivial.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <numeric>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace Slic3r {
 

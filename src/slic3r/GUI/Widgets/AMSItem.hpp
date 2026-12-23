@@ -61,10 +61,10 @@ enum AMSModel {
     N3F_AMS             = 3,
     N3S_AMS             = 4,    //n3s  single_ams
     ZMULTI_A_AMS        = 6,    //rack AMS-3H (H3C), mirrors DevAmsType::ZMULTI_A
-    ZMULTI_B_AMS        = 7     //rack AMS-B, mirrors DevAmsType::ZMULTI_B
+    ZMULTI_B_AMS        = 7     //rack AMS-3P, mirrors DevAmsType::ZMULTI_B
 };
 
-// Orca: rack AMS (H3C AMS-3H / AMS-B), 9 slots drawn in two staggered rows
+// Orca: rack AMS (H3C AMS-3H / AMS-3P), 9 slots drawn in two staggered rows
 inline bool is_rack_ams_model(AMSModel model) { return model == ZMULTI_A_AMS || model == ZMULTI_B_AMS; }
 
 enum AMSModelOriginType {
@@ -212,6 +212,7 @@ struct Caninfo
     float           k = 0.0f;
     float           n = 0.0f;
     std::vector<wxColour> material_cols;
+    bool            can_refresh = true; // Orca: the printer can re-read this slot on request
 
 public:
     bool operator==(const Caninfo& other) const
@@ -226,7 +227,8 @@ public:
             filament_id == other.filament_id &&
             k == other.k &&
             n == other.n &&
-            material_cols == other.material_cols)
+            material_cols == other.material_cols &&
+            can_refresh == other.can_refresh)
         {
             return true;
         }
@@ -378,8 +380,6 @@ protected:
     wxString         m_refresh_id;
     wxBoxSizer *     m_size_body;
     virtual void     DoSetSize(int x, int y, int width, int height, int sizeFlags = wxSIZE_AUTO);
-
-    bool m_disable_mode{ false };
 };
 
 /*************************************************

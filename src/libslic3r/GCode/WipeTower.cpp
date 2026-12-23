@@ -58,12 +58,6 @@ static constexpr int    arc_fit_size = 20;
 enum class LimitFlow { None, LimitPrintFlow, LimitRammingFlow, LimitRammingFlowNC};//nc:nozzle change
 static const std::map<float, float> nozzle_diameter_to_nozzle_change_width{{0.2f, 0.5f}, {0.4f, 1.0f}, {0.6f, 1.2f}, {0.8f, 1.4f}};
 
-// Per-diameter prime tower defaults of the multi nozzle diameter mode, defined in PrintConfig.cpp next to the
-// other per-diameter defaults. Declared here only, as nothing else uses them.
-double multi_nozzle_prime_tower_line_width(double nozzle_diameter, double preset_value);
-double multi_nozzle_prime_tower_ramming_line_width(double nozzle_diameter, double preset_value);
-double multi_nozzle_prime_tower_feedrate_factor(double nozzle_diameter, double preset_value);
-
 static float nozzle_change_width_for_diameter(float nozzle_diameter)
 {
     auto best = nozzle_diameter_to_nozzle_change_width.begin();
@@ -1563,9 +1557,7 @@ public:
         std::string buffer;
         // Only wait before cooling: G1 is non-blocking, so M104 cool-down must not start mid-travel.
         // Heating can start early and does not need M400.
-        // Orca: Bambu Studio's multi-nozzle tower (handle_hotend_as_extruder) only; the other printers keep
-        // waiting before heating as well, and get no W/C marks.
-        if (wait_for_moves && (!is_heating || !m_handle_hotend_as_extruder))
+        if (wait_for_moves && !is_heating)
             buffer += "M400\n";
         buffer += "M104";
         if (!m_handle_hotend_as_extruder) {
@@ -1878,11 +1870,11 @@ float WipeTower::get_auto_brim_by_height(float max_height)
     return 8.f;
 }
 
-float WipeTower::estimate_brim_real_width(float brim_width, float nozzle_diameter, float first_layer_height, bool type2)
+float WipeTower::estimate_brim_real_width(float brim_width, float nozzle_diameter, float first_layer_height, bool type2, float configured_line_width)
 {
     if (brim_width <= 0.f)
         return brim_width;
-    const float spacing = nozzle_diameter * 1.25f - first_layer_height * float(1. - M_PI_4); // Width_To_Nozzle_Ratio
+    const float spacing = perimeter_width(nozzle_diameter, configured_line_width) - first_layer_height * float(1. - M_PI_4);
     if (spacing <= EPSILON)
         return brim_width;
     const int loops_num = int((brim_width + spacing / 2.f) / spacing);
@@ -1900,11 +1892,11 @@ float WipeTower::nozzle_change_perimeter_width(float nozzle_diameter)
     return it != nozzle_diameter_to_nozzle_change_width.end() ? it->second : 2.f * nozzle_diameter * 1.25f;
 }
 
-float WipeTower::estimate_tower_blocks_depth(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing)
+float WipeTower::estimate_tower_blocks_depth(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing, float configured_line_width)
 {
     if (purges.empty() || layer_height < EPSILON || nozzle_diameter < EPSILON)
         return 0.f;
-    const float pw         = nozzle_diameter * 1.25f; // Width_To_Nozzle_Ratio
+    const float pw         = perimeter_width(nozzle_diameter, configured_line_width);
     const float ncpw       = nozzle_change_perimeter_width(nozzle_diameter);
     const float line_width = width - 2.f * pw;
     if (line_width <= EPSILON)
@@ -1956,13 +1948,13 @@ float WipeTower::rib_footprint_side(float width, float depth, float rib_width, f
     return std::max(width, depth) + 2.f * per_side;
 }
 
-float WipeTower::estimate_rib_tower_bbox_side(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing, float rib_width, float extra_rib_length, float max_height)
+float WipeTower::estimate_rib_tower_bbox_side(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing, float rib_width, float extra_rib_length, float max_height, float configured_line_width)
 {
     if (purges.empty() || width < EPSILON || layer_height < EPSILON || nozzle_diameter < EPSILON)
         return 0.f;
-    const float pw     = nozzle_diameter * 1.25f; // Width_To_Nozzle_Ratio
-    const float square = align_ceil(std::sqrt(estimate_tower_blocks_depth(purges, width, layer_height, nozzle_diameter, extra_spacing) * width), pw);
-    const float depth  = estimate_tower_blocks_depth(purges, square, layer_height, nozzle_diameter, extra_spacing);
+    const float pw     = perimeter_width(nozzle_diameter, configured_line_width);
+    const float square = align_ceil(std::sqrt(estimate_tower_blocks_depth(purges, width, layer_height, nozzle_diameter, extra_spacing, configured_line_width) * width), pw);
+    const float depth  = estimate_tower_blocks_depth(purges, square, layer_height, nozzle_diameter, extra_spacing, configured_line_width);
     return rib_footprint_side(square, depth, rib_width, extra_rib_length, max_height);
 }
 
@@ -2446,22 +2438,13 @@ Vec2f WipeTower::get_next_pos(const WipeTower::box_coordinates &cleaning_box, fl
 {
     const float &xl = cleaning_box.ld.x();
     const float &xr = cleaning_box.rd.x();
-    float y_offset;
-    if (m_handle_hotend_as_extruder) {
-        const float dy = wipe_line_spacing(solid_toolchange);
-        const float box_depth = cleaning_box.lu.y() - cleaning_box.ld.y();
-        y_offset = std::max(0.f, box_depth - dy);
-        if (!solid_toolchange && xr > xl) {
-            const int line_count = std::max(1, int(std::ceil(wipe_length / (xr - xl))));
-            // N rows contain N - 1 vertical steps. Starting one extra step up leaves a hole at the
-            // band's bottom while cur_depth still advances as if that hole had been filled.
-            y_offset = std::min(float(line_count - 1) * dy, y_offset);
-        }
-    } else {
-        // Printers without a hotend rack keep the original start row, so their towers slice as before.
-        const int   line_count = int(wipe_length / (xr - xl));
-        const float dy         = m_layer_info->extra_spacing * get_block_gap_width(m_current_tool, false);
-        y_offset               = float(line_count) * dy;
+    const float dy = wipe_line_spacing(solid_toolchange);
+    const float box_depth = cleaning_box.lu.y() - cleaning_box.ld.y();
+    float y_offset = std::max(0.f, box_depth - dy);
+    if (!solid_toolchange && xr > xl) {
+        const int line_count = std::max(1, int(std::ceil(wipe_length / (xr - xl))));
+        // N rows of purge span N - 1 line spacings.
+        y_offset = std::min(float(line_count - 1) * dy, y_offset);
     }
     const Vec2f pos_offset = Vec2f(0.f, m_depth_traversed);
 
@@ -4382,10 +4365,14 @@ WipeTower::ToolChangeResult WipeTower::finish_layer_new(bool extrude_perimeter, 
     // if they were and all of them dropped out, there is genuinely nothing to fill.
     if (fill_boxes.empty() && !multi_block_fill) {
         float fill_box_depth = m_wipe_tower_depth - 2 * wall_width;
-        // Use the band's own depth: m_layer_info->depth is locked to the full tower depth when the outer
-        // walls are kept unshrunk (side scrape), which would lay the grid over an area nothing supports.
+        // With the side scrape or a hotend rack, use the band's own depth: m_layer_info->depth is locked to the full
+        // tower depth when the outer walls are kept unshrunk (side scrape), which would lay the grid over an area
+        // nothing supports. Other printers keep m_layer_info->depth, so their towers stay as they were.
         if (m_wipe_tower_blocks.size() == 1)
-            fill_box_depth = band_fill_depth(m_wipe_tower_blocks.front(), m_cur_layer_id) - 2 * wall_width;
+            fill_box_depth = (m_enable_side_scrape || m_handle_hotend_as_extruder ?
+                                  band_fill_depth(m_wipe_tower_blocks.front(), m_cur_layer_id) :
+                                  m_layer_info->depth) -
+                             2 * wall_width;
         fill_boxes.emplace_back(Vec2f(wall_width, wall_width), m_wipe_tower_width - 2 * wall_width, fill_box_depth);
     }
 

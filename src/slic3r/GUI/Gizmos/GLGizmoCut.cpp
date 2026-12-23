@@ -1,6 +1,8 @@
 #include "GLGizmoCut.hpp"
+#include "slic3r/GUI/CameraUtils.hpp"
 #include "slic3r/GUI/SyntheticInput.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI_Colors.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -9,6 +11,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <Eigen/Geometry>
 #include <boost/log/trivial.hpp>
 #include <glad/gl.h>
@@ -19,6 +22,7 @@
 #include <string>
 #include "slic3r/GUI/GLModel.hpp"
 #include "libslic3r/Point.hpp"
+#include "libslic3r/Polygon.hpp"
 #include <utility>
 #include "slic3r/GUI/Gizmos/GLGizmoBase.hpp"
 #include "libslic3r/Model.hpp"
@@ -81,8 +85,9 @@ namespace Slic3r {
 namespace GUI {
 
 static const ColorRGBA GRABBER_COLOR = ColorRGBA::YELLOW();
-static const ColorRGBA UPPER_PART_COLOR = ColorRGBA::CYAN();
-static const ColorRGBA LOWER_PART_COLOR = ColorRGBA::MAGENTA();
+// ORCA: part colors follow the color set
+static const ColorRGBA& upper_part_color() { return ui_colors().cut_pair[0]; }
+static const ColorRGBA& lower_part_color() { return ui_colors().cut_pair[1]; }
 static const ColorRGBA MODIFIER_COLOR   = ColorRGBA(0.75f, 0.75f, 0.75f, 0.5f);
 
 // connector colors
@@ -97,7 +102,7 @@ static const ColorRGBA CONNECTOR_ERR_COLOR  = ColorRGBA(1.0f, 0.3f, 0.3f, 0.5f);
 static const ColorRGBA HOVERED_ERR_COLOR    = ColorRGBA(1.0f, 0.3f, 0.3f, 1.0f);
 
 static const ColorRGBA CUT_PLANE_DEF_COLOR  = ColorRGBA(0.9f, 0.9f, 0.9f, 0.5f);
-static const ColorRGBA CUT_PLANE_ERR_COLOR  = ColorRGBA(1.0f, 0.8f, 0.8f, 0.5f);
+static const ColorRGBA CUT_PLANE_ERR_COLOR  = ColorRGBA(1.0f, 0.3f, 0.3f, 0.5f); // ORCA: darker red, also visible with red-green colorblindness
 
 const unsigned int AngleResolution = 64;
 const unsigned int ScaleStepsCount = 72;
@@ -325,6 +330,8 @@ std::string GLGizmoCut3D::get_tooltip() const
     }
 
     // ---- Bounded cut ----
+    if (is_move_area_grabber(m_hover_id))
+        return _u8L("Drag to move the cut area");
     if (is_resize_grabber(m_hover_id)) {
         const double koef = m_imperial_units ? GizmoObjectManipulation::mm_to_in : 1.0;
         const std::string unit_str = " " + (m_imperial_units ? _u8L_CONTEXT("in", "inches") : _u8L("mm"));
@@ -1275,8 +1282,8 @@ void GLGizmoCut3D::render_cut_plane_grabbers()
 
         // render sphere grabber
         size = m_dragging ? get_dragging_half_size(mean_size) : get_half_size(mean_size);
-        color = m_hover_id == Y ? ColorRGBA::Y() : // ORCA match axis colors
-                m_hover_id == X ? ColorRGBA::X() : // ORCA match axis colors
+        color = m_hover_id == Y ? ui_colors().axes[Y] : // ORCA match axis colors
+                m_hover_id == X ? ui_colors().axes[X] : // ORCA match axis colors
                 m_hover_id == Z ? GRABBER_COLOR                     :   ColorRGBA::GRAY();
         render_model(m_sphere.model, color, view_matrix * translation_transform(m_grabber_connection_len * Vec3d::UnitZ()) * scale_transform(size));
     }
@@ -1290,7 +1297,7 @@ void GLGizmoCut3D::render_cut_plane_grabbers()
         size = m_dragging && m_hover_id == X ? get_dragging_half_size(mean_size) : get_half_size(mean_size);
         const Vec3d cone_scale = Vec3d(0.75 * size, 0.75 * size, 1.8 * size);
         //color = m_hover_id == X ? complementary(ColorRGBA::X()) : ColorRGBA::X();
-        color = ColorRGBA::X(); // ORCA match axis colors
+        color = ui_colors().axes[X]; // ORCA match axis colors
 
         if (m_hover_id == X) {
             render_grabber_connection(color, view_matrix);
@@ -1310,7 +1317,7 @@ void GLGizmoCut3D::render_cut_plane_grabbers()
         size = m_dragging && m_hover_id == Y ? get_dragging_half_size(mean_size) : get_half_size(mean_size);
         const Vec3d cone_scale = Vec3d(0.75 * size, 0.75 * size, 1.8 * size);
         //color = m_hover_id == Y ? complementary(ColorRGBA::Y()) : ColorRGBA::Y();
-        color = ColorRGBA::Y(); // ORCA match axis colors
+        color = ui_colors().axes[Y]; // ORCA match axis colors
 
         if (m_hover_id == Y) {
             render_grabber_connection(color, view_matrix);
@@ -1330,7 +1337,7 @@ void GLGizmoCut3D::render_cut_plane_grabbers()
         if (no_xy_grabber_hovered || m_hover_id == CutPlaneZRotation)
         {
             size = 0.75 * (m_dragging ? get_dragging_half_size(mean_size) : get_half_size(mean_size));
-            color = ColorRGBA::Z(); // ORCA match axis colors
+            color = ui_colors().axes[Z]; // ORCA match axis colors
             const ColorRGBA cp_color = m_hover_id == CutPlaneZRotation ? color : m_plane.model.get_color();
 
             const double grabber_shift = -1.75 * m_grabber_connection_len;
@@ -1357,7 +1364,7 @@ void GLGizmoCut3D::render_cut_plane_grabbers()
         if (no_xy_grabber_hovered || m_hover_id == CutPlaneXMove)
         {
             size = (m_dragging ? get_dragging_half_size(mean_size) : get_half_size(mean_size));
-            color = m_hover_id == CutPlaneXMove ? ColorRGBA::X() : m_plane.model.get_color(); // ORCA match axis colors
+            color = m_hover_id == CutPlaneXMove ? ui_colors().axes[X] : m_plane.model.get_color(); // ORCA match axis colors
 
             render_grabber_connection(GRABBER_COLOR, view_matrix * rotation_transform(0.5 * PI * Vec3d::UnitY()), 0.75);
 
@@ -1375,7 +1382,7 @@ void GLGizmoCut3D::render_cut_plane_grabbers()
         if (m_groove.angle > 0.0f && (no_xy_grabber_hovered || m_hover_id == CutPlaneYMove))
         {
             size = (m_dragging ? get_dragging_half_size(mean_size) : get_half_size(mean_size));
-            color = m_hover_id == CutPlaneYMove ? ColorRGBA::Y() : m_plane.model.get_color(); // ORCA match axis colors
+            color = m_hover_id == CutPlaneYMove ? ui_colors().axes[Y] : m_plane.model.get_color(); // ORCA match axis colors
 
             render_grabber_connection(GRABBER_COLOR, view_matrix * rotation_transform(-0.5 * PI * Vec3d::UnitX()), 0.75);
 
@@ -1528,7 +1535,7 @@ void GLGizmoCut3D::apply_color_clip_plane_colors()
     if (CutMode(m_mode) == CutMode::cutTongueAndGroove)
         m_parent.set_color_clip_plane_colors({ CUT_PLANE_DEF_COLOR , CUT_PLANE_DEF_COLOR });
     else
-        m_parent.set_color_clip_plane_colors({ UPPER_PART_COLOR , LOWER_PART_COLOR });
+        m_parent.set_color_clip_plane_colors({ upper_part_color() , lower_part_color() });
 }
 
 void GLGizmoCut3D::on_set_state()
@@ -1553,6 +1560,7 @@ void GLGizmoCut3D::on_set_state()
             oc->release();
         }
         m_selected.clear();
+        m_area_resize_mode = false; // bounded cut
         m_parent.set_use_color_clip_plane(false);
         //m_c->selection_info()->set_use_shift(false);
 
@@ -1593,10 +1601,14 @@ void GLGizmoCut3D::on_register_raycasters_for_picking()
 
         m_raycasters.emplace_back(m_parent.add_raycaster_for_picking(SceneRaycaster::EType::FallbackGizmo, CutPlane, *m_plane.mesh_raycaster, Transform3d::Identity()));
 
-        // ---- Bounded cut: resize handles, in GrabberID order ----
-        if (is_bounded_cut())
-            for (int id = ResizeXPos; id <= ResizeCorner3; ++id)
-                m_raycasters.emplace_back(m_parent.add_raycaster_for_picking(SceneRaycaster::EType::Gizmo, id, *m_cube.mesh_raycaster, Transform3d::Identity()));
+        // ---- Bounded cut: crop handles while Resize is on, otherwise the move handle ----
+        if (is_bounded_cut()) {
+            if (m_area_resize_mode)
+                for (int id = ResizeXPos; id <= ResizeCorner3; ++id)
+                    m_raycasters.emplace_back(m_parent.add_raycaster_for_picking(SceneRaycaster::EType::Gizmo, id, *m_cube.mesh_raycaster, Transform3d::Identity()));
+            else
+                m_raycasters.emplace_back(m_parent.add_raycaster_for_picking(SceneRaycaster::EType::Gizmo, MoveArea, *m_sphere.mesh_raycaster, Transform3d::Identity()));
+        }
 
         if (CutMode(m_mode) == CutMode::cutTongueAndGroove) {
             m_raycasters.emplace_back(m_parent.add_raycaster_for_picking(SceneRaycaster::EType::Gizmo, CutPlaneZRotation, *m_sphere.mesh_raycaster, Transform3d::Identity()));
@@ -1705,12 +1717,18 @@ void GLGizmoCut3D::update_raycasters_for_picking_transform()
 
         m_raycasters[id++]->set_transform(is_bounded_cut() ? cut_rect_matrix() : trafo);
 
-        // ---- Bounded cut: resize handles ----
+        // ---- Bounded cut: crop handles while Resize is on, otherwise the move handle ----
         if (is_bounded_cut()) {
-            const double handle = 0.6 * size;
-            for (int rid = ResizeXPos; rid <= ResizeCorner3; ++rid) {
-                const Vec2d p = resize_grabber_pos(rid);
-                m_raycasters[id++]->set_transform(trafo * translation_transform(Vec3d(p.x(), p.y(), 0.) - 0.5 * handle * Vec3d::Ones()) * scale_transform(handle));
+            if (m_area_resize_mode) {
+                const double handle = size;
+                for (int rid = ResizeXPos; rid <= ResizeCorner3; ++rid) {
+                    const Vec2d p = resize_grabber_pos(rid);
+                    m_raycasters[id++]->set_transform(trafo * translation_transform(Vec3d(p.x(), p.y(), 0.) - 0.5 * handle * Vec3d::Ones()) * scale_transform(handle));
+                }
+            }
+            else {
+                const Vec2d p = move_area_grabber_pos();
+                m_raycasters[id++]->set_transform(trafo * translation_transform(Vec3d(p.x(), p.y(), 0.)) * scale_transform(1.4 * size));
             }
         }
 
@@ -1929,6 +1947,8 @@ void GLGizmoCut3D::on_dragging(const UpdateData& data)
         dragging_grabber_rotation(data);
     else if (is_resize_grabber(m_hover_id)) // bounded cut
         dragging_grabber_resize(data);
+    else if (is_move_area_grabber(m_hover_id)) // bounded cut
+        dragging_grabber_move_area(data);
     else if (m_hover_id >= m_connectors_group_id && m_connector_mode == CutConnectorMode::Manual)
         dragging_connector(data);
     check_and_update_connectors_state();
@@ -1945,6 +1965,12 @@ void GLGizmoCut3D::on_start_dragging()
 
     if (m_hover_id == X || m_hover_id == Y || m_hover_id == CutPlaneZRotation)
         m_start_dragging_m = m_rotation_m;
+
+    if (is_move_area_grabber(m_hover_id)) { // bounded cut
+        m_move_area_started = false;
+        m_move_rect_min     = m_rect_min;
+        m_move_rect_max     = m_rect_max;
+    }
 }
 
 void GLGizmoCut3D::on_stop_dragging()
@@ -1962,9 +1988,10 @@ void GLGizmoCut3D::on_stop_dragging()
     }
 
     // ---- Bounded cut: classify the faces against the new area; the infinite cut is kept ----
-    else if (is_resize_grabber(m_hover_id)) {
+    else if (is_resize_grabber(m_hover_id) || is_move_area_grabber(m_hover_id)) {
         if ((m_rect_min - m_ar_rect_min).norm() > EPSILON || (m_rect_max - m_ar_rect_max).norm() > EPSILON) {
-            Plater::TakeSnapshot snapshot(wxGetApp().plater(), _u8L("Resize cut area"), UndoRedo::SnapshotType::GizmoAction);
+            Plater::TakeSnapshot snapshot(wxGetApp().plater(), is_move_area_grabber(m_hover_id) ? _u8L("Move cut area") : _u8L("Resize cut area"),
+                                          UndoRedo::SnapshotType::GizmoAction);
             m_ar_rect_min = m_rect_min;
             m_ar_rect_max = m_rect_max;
         }
@@ -2315,7 +2342,7 @@ void GLGizmoCut3D::PartSelection::render(const Vec3d* normal, GLModel& sphere_mo
                 glsafe(::glEnable(GL_BLEND));
                 glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
             }
-            m_parts[id].glmodel.set_color(m_parts[id].is_modifier ? MODIFIER_COLOR : (m_parts[id].selected ? UPPER_PART_COLOR : LOWER_PART_COLOR));
+            m_parts[id].glmodel.set_color(m_parts[id].is_modifier ? MODIFIER_COLOR : (m_parts[id].selected ? upper_part_color() : lower_part_color()));
             m_parts[id].glmodel.render();
             if (m_parts[id].is_modifier)
                 glsafe(::glDisable(GL_BLEND));
@@ -2587,16 +2614,8 @@ Vec2d GLGizmoCut3D::resize_grabber_pos(int id) const
 
 void GLGizmoCut3D::dragging_grabber_resize(const GLGizmoBase::UpdateData& data)
 {
-    // The mouse ray in the plane's own frame, meeting the plane z = 0.
-    const Transform3d to_plane = (translation_transform(m_plane_center) * m_rotation_m).inverse();
-    const Vec3d a   = to_plane * data.mouse_ray.a;
-    const Vec3d b   = to_plane * data.mouse_ray.b;
-    const Vec3d dir = b - a;
-    if (std::abs(dir.z()) < EPSILON)
-        return;
-    const double t = -a.z() / dir.z();
-    Vec2d p = (a + t * dir).head<2>();
-    if (!p.allFinite())
+    Vec2d p;
+    if (!mouse_ray_on_plane(data.mouse_ray, p))
         return;
     if (Slic3r::GUI::get_key_state(WXK_SHIFT))
         p = (p / m_snap_step).array().round().matrix() * m_snap_step;
@@ -2615,6 +2634,57 @@ void GLGizmoCut3D::dragging_grabber_resize(const GLGizmoBase::UpdateData& data)
 
     // The archived area stays as it was until the drag ends, so undo goes back to it.
     set_cut_rect(mn, mx, false);
+}
+
+bool GLGizmoCut3D::mouse_ray_on_plane(const Linef3& ray, Vec2d& p) const
+{
+    // The mouse ray in the plane's own frame, meeting the plane z = 0.
+    const Transform3d to_plane = (translation_transform(m_plane_center) * m_rotation_m).inverse();
+    const Vec3d a   = to_plane * ray.a;
+    const Vec3d b   = to_plane * ray.b;
+    const Vec3d dir = b - a;
+    if (std::abs(dir.z()) < EPSILON)
+        return false;
+    const double t = -a.z() / dir.z();
+    p = (a + t * dir).head<2>();
+    return p.allFinite();
+}
+
+Vec2d GLGizmoCut3D::move_area_grabber_pos() const
+{
+    // In the middle of the area, unless that is where the plane's own grabbers stand.
+    const Vec2d  c     = 0.5 * (m_rect_min + m_rect_max);
+    const double size  = get_half_size(get_grabber_mean_size(m_bounding_box));
+    const double clear = 2.5 * size;
+    if (c.norm() < clear)
+        return { c.x(), m_rect_min.y() < -clear ? -clear : 0.5 * (m_rect_min.y() + std::min(c.y(), 0.)) };
+    return c;
+}
+
+void GLGizmoCut3D::dragging_grabber_move_area(const GLGizmoBase::UpdateData& data)
+{
+    Vec2d p;
+    if (!mouse_ray_on_plane(data.mouse_ray, p))
+        return;
+    if (!m_move_area_started) {
+        m_move_area_started = true;
+        m_move_area_start   = p;
+        return;
+    }
+    Vec2d delta = p - m_move_area_start;
+    if (Slic3r::GUI::get_key_state(WXK_SHIFT))
+        delta = (delta / m_snap_step).array().round().matrix() * m_snap_step;
+    // The size stays as it is; the archived area stays until the drag ends, so undo goes back to it.
+    set_cut_rect(m_move_rect_min + delta, m_move_rect_max + delta, false);
+}
+
+void GLGizmoCut3D::set_area_resize_mode(bool on)
+{
+    if (m_area_resize_mode == on)
+        return;
+    m_area_resize_mode = on;
+    update_raycasters_for_picking();
+    m_parent.request_extra_frame();
 }
 
 void GLGizmoCut3D::set_cut_rect(const Vec2d& min, const Vec2d& max, bool archive /*= true*/)
@@ -2699,6 +2769,8 @@ void GLGizmoCut3D::set_bounded_plane(bool bounded)
     m_bounded_plane = bounded;
     if (bounded)
         m_rect_fit_pending = true;
+    else
+        m_area_resize_mode = false;
     update_plane_model();
     reset_cut_by_contours();
     check_and_update_connectors_state();
@@ -2724,50 +2796,129 @@ void GLGizmoCut3D::render_cut_area_grabbers(const Transform3d& view_matrix)
     }
 
     const Camera& camera = wxGetApp().plater()->get_camera();
-    const ColorRGBA outline_color = m_area_straddles_live ? CUT_PLANE_ERR_COLOR : GRABBER_COLOR;
+    const ColorRGBA outline_color = m_area_straddles_live ? CUT_PLANE_ERR_COLOR :
+                                    m_area_resize_mode   ? ColorRGBA::WHITE()  : GRABBER_COLOR;
     render_line(m_cut_area_outline, ColorRGBA(outline_color.r(), outline_color.g(), outline_color.b(), 1.f),
-                camera.get_view_matrix() * cut_rect_matrix(), 0.2f);
+                camera.get_view_matrix() * cut_rect_matrix(), m_area_resize_mode ? 0.3f : 0.2f);
 
-    const double handle = 0.6 * get_half_size(get_grabber_mean_size(m_bounding_box));
-    for (int id = ResizeXPos; id <= ResizeCorner3; ++id) {
+    const double size = get_half_size(get_grabber_mean_size(m_bounding_box));
+
+    if (!m_area_resize_mode) {
+        // The move handle: a blue ball with four arrows lying in the plane.
+        const ColorRGBA blue  = m_hover_id == MoveArea ? ColorRGBA(0.55f, 0.78f, 1.0f, 1.f) : ColorRGBA(0.16f, 0.50f, 0.95f, 1.f);
+        const Vec2d     p     = move_area_grabber_pos();
+        const Transform3d at  = view_matrix * translation_transform(Vec3d(p.x(), p.y(), 0.));
+        render_model(m_sphere.model, blue, at * scale_transform(0.9 * size));
+        const Vec3d cone_scale(0.45 * size, 0.45 * size, 1.0 * size);
+        const double arm = 1.2 * size;
+        render_model(m_cone.model, blue, at * translation_transform(arm * Vec3d::UnitY()) * rotation_transform(-0.5 * PI * Vec3d::UnitX()) * scale_transform(cone_scale));
+        render_model(m_cone.model, blue, at * translation_transform(-arm * Vec3d::UnitY()) * rotation_transform(0.5 * PI * Vec3d::UnitX()) * scale_transform(cone_scale));
+        render_model(m_cone.model, blue, at * translation_transform(arm * Vec3d::UnitX()) * rotation_transform(0.5 * PI * Vec3d::UnitY()) * scale_transform(cone_scale));
+        render_model(m_cone.model, blue, at * translation_transform(-arm * Vec3d::UnitX()) * rotation_transform(-0.5 * PI * Vec3d::UnitY()) * scale_transform(cone_scale));
+        return;
+    }
+
+    // Resize is on: white crop handles, an L at each corner and a bar in the middle of each edge.
+    const double thick = 0.3 * size;
+    const double arm   = 1.4 * size;
+    auto bar = [&](int id, const Vec2d& from, const Vec2d& to) {
+        const ColorRGBA color = m_hover_id == id ? GRABBER_COLOR : ColorRGBA::WHITE();
+        const Vec2d mn = from.cwiseMin(to) - 0.5 * Vec2d(thick, thick);
+        const Vec2d sz = (to - from).cwiseAbs() + Vec2d(thick, thick);
+        render_model(m_cube.model, color, view_matrix * translation_transform(Vec3d(mn.x(), mn.y(), -0.5 * thick)) * scale_transform(Vec3d(sz.x(), sz.y(), thick)));
+    };
+    const Vec2d sz  = m_rect_max - m_rect_min;
+    const double ax = std::min(arm, 0.45 * sz.x());
+    const double ay = std::min(arm, 0.45 * sz.y());
+    for (int id = ResizeCorner0; id <= ResizeCorner3; ++id) {
+        const Vec2d p  = resize_grabber_pos(id);
+        const double dx = (id == ResizeCorner0 || id == ResizeCorner3) ? ax : -ax;
+        const double dy = (id == ResizeCorner0 || id == ResizeCorner1) ? ay : -ay;
+        bar(id, p, p + Vec2d(dx, 0.));
+        bar(id, p, p + Vec2d(0., dy));
+    }
+    for (int id = ResizeXPos; id <= ResizeYNeg; ++id) {
         const Vec2d p = resize_grabber_pos(id);
-        const ColorRGBA color = m_hover_id == id ? GRABBER_COLOR : ColorRGBA::GRAY();
-        render_model(m_cube.model, color, view_matrix * translation_transform(Vec3d(p.x(), p.y(), 0.) - 0.5 * handle * Vec3d::Ones()) * scale_transform(handle));
+        const Vec2d half = (id == ResizeXPos || id == ResizeXNeg) ? Vec2d(0., std::min(arm, 0.3 * sz.y())) : Vec2d(std::min(arm, 0.3 * sz.x()), 0.);
+        bar(id, p - half, p + half);
     }
 }
 
-void GLGizmoCut3D::render_cut_area_size_input(const wxString& label, int axis)
+void GLGizmoCut3D::render_cut_area_dimming()
 {
-    ImGui::AlignTextToFramePadding();
-    m_imgui->text(label);
-    ImGui::SameLine(m_label_width);
-    ImGui::PushItemWidth(0.3f * m_control_width);
+    // While Resize is on, the scene outside the area is dimmed, like cropping a picture.
+    if (!is_bounded_cut() || !m_area_resize_mode || m_connectors_editing)
+        return;
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    const std::vector<Vec3d> corners = cut_rect_world();
+    const Transform3d& view = camera.get_view_matrix();
+    for (const Vec3d& pt : corners)
+        if ((view * pt).z() >= 0.) // behind the eye: the projection would be wrong
+            return;
+    const Points pts = CameraUtils::project(camera, corners);
+    if (pts.size() != 4)
+        return;
+    ImVec2 in[4];
+    ImVec2 centre(0.f, 0.f);
+    for (int i = 0; i < 4; ++i) {
+        in[i] = ImVec2(float(pts[i].x()), float(pts[i].y()));
+        centre.x += 0.25f * in[i].x;
+        centre.y += 0.25f * in[i].y;
+    }
+    // Four pieces, each from an edge of the area out past the edge of the screen.
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float  reach   = 4.f * (display.x + display.y);
+    auto far_point = [&](const ImVec2& p) {
+        const float dx = p.x - centre.x, dy = p.y - centre.y;
+        const float len = std::max(1.f, std::sqrt(dx * dx + dy * dy));
+        return ImVec2(centre.x + dx / len * reach, centre.y + dy / len * reach);
+    };
+    ImDrawList*       dl    = ImGui::GetBackgroundDrawList();
+    const ImDrawListFlags flags = dl->Flags;
+    // The toolbar at the top stays as it is.
+    dl->PushClipRect(ImVec2(0.f, m_parent.get_top_toolbar_height()), display, false);
+    dl->Flags &= ~ImDrawListFlags_AntiAliasedFill; // no seams between the pieces
+    const ImU32 dim = IM_COL32(0, 0, 0, 140);
+    for (int i = 0; i < 4; ++i) {
+        const int j = (i + 1) % 4;
+        const ImVec2 quad[4] = { in[i], in[j], far_point(in[j]), far_point(in[i]) };
+        dl->AddConvexPolyFilled(quad, 4, dim);
+    }
+    dl->Flags = flags;
 
-    const double koef = m_imperial_units ? GizmoObjectManipulation::mm_to_in : 1.0;
-    const double in_size = m_rect_max[axis] - m_rect_min[axis];
-    double value = in_size * koef;
-    ImGui::InputDouble(("##cut_area_" + std::to_string(axis)).c_str(), &value, 0.0, 0.0, "%.2f", ImGuiInputTextFlags_CharsDecimal);
-    const bool editing_done = ImGui::IsItemDeactivatedAfterEdit();
-    ImGui::PopItemWidth();
-
-    const double val = std::max(1., value / koef); // keep at least 1 mm
-    if (std::abs(val - in_size) > EPSILON) {
-        if (!m_rect_input_snapshot_taken) {
-            // One undo step per edit: the snapshot keeps the area as it was before the edit.
-            Plater::TakeSnapshot snapshot(wxGetApp().plater(), _u8L("Resize cut area"), UndoRedo::SnapshotType::GizmoAction);
-            m_rect_input_snapshot_taken = true;
+    // The outline and the crop handles go on top of the dimming, white like a picture crop.
+    const ColorRGBA hover_rgba = GRABBER_COLOR;
+    const ImU32 white = IM_COL32(255, 255, 255, 255);
+    const ImU32 hover = IM_COL32(int(255 * hover_rgba.r()), int(255 * hover_rgba.g()), int(255 * hover_rgba.b()), 255);
+    const ImU32 line  = m_area_straddles_live ? IM_COL32(int(255 * CUT_PLANE_ERR_COLOR.r()), int(255 * CUT_PLANE_ERR_COLOR.g()), int(255 * CUT_PLANE_ERR_COLOR.b()), 255) : white;
+    dl->AddPolyline(in, 4, line, true, 1.5f);
+    const float thick = std::max(3.f, 0.25f * ImGui::GetFontSize());
+    const float arm   = 1.3f * ImGui::GetFontSize();
+    auto unit = [](const ImVec2& a, const ImVec2& b) {
+        const float dx = b.x - a.x, dy = b.y - a.y;
+        const float len = std::max(1e-3f, std::sqrt(dx * dx + dy * dy));
+        return std::make_pair(ImVec2(dx / len, dy / len), len);
+    };
+    auto add = [](const ImVec2& p, const ImVec2& d, float t) { return ImVec2(p.x + d.x * t, p.y + d.y * t); };
+    // Corners: cut_rect_world() gives them in the order ResizeCorner0..3.
+    for (int i = 0; i < 4; ++i) {
+        const ImU32 col = m_hover_id == ResizeCorner0 + i ? hover : white;
+        for (int k : { (i + 1) % 4, (i + 3) % 4 }) {
+            const auto [d, len] = unit(in[i], in[k]);
+            dl->AddLine(add(in[i], d, -0.5f * thick), add(in[i], d, std::min(arm, 0.4f * len)), col, thick);
         }
-        const double c = 0.5 * (m_rect_min[axis] + m_rect_max[axis]); // resize about the centre
-        Vec2d mn = m_rect_min, mx = m_rect_max;
-        mn[axis] = c - 0.5 * val;
-        mx[axis] = c + 0.5 * val;
-        set_cut_rect(mn, mx, false);
     }
-    if (editing_done && m_rect_input_snapshot_taken) {
-        m_rect_input_snapshot_taken = false;
-        set_cut_rect(m_rect_min, m_rect_max);
-        rebuild_bounded_plan();
+    // Edges: a bar in the middle of each side.
+    const std::pair<int, int> edges[4] = { { 1, 2 }, { 3, 0 }, { 2, 3 }, { 0, 1 } }; // ResizeXPos, ResizeXNeg, ResizeYPos, ResizeYNeg
+    for (int e = 0; e < 4; ++e) {
+        const ImVec2& a = in[edges[e].first];
+        const ImVec2& b = in[edges[e].second];
+        const ImVec2  m((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+        const auto [d, len] = unit(a, b);
+        const float half = std::min(arm, 0.2f * len);
+        dl->AddLine(add(m, d, -half), add(m, d, half), m_hover_id == ResizeXPos + e ? hover : white, thick);
     }
+    dl->PopClipRect();
 }
 
 void GLGizmoCut3D::render_cut_area_input()
@@ -2786,7 +2937,14 @@ void GLGizmoCut3D::render_cut_area_input()
     if (!is_bounded_cut())
         return;
 
-    render_cut_area_size_input(_L("Width"), 0);
+    // The size is shown, not typed: Resize turns on handles to drag, like cropping a picture.
+    const double koef = m_imperial_units ? GizmoObjectManipulation::mm_to_in : 1.0;
+    const wxString unit_str = m_imperial_units ? _L_CONTEXT("in", "inches") : _L("mm");
+    ImGui::AlignTextToFramePadding();
+    m_imgui->text(_L("Area"));
+    ImGui::SameLine(m_label_width);
+    ImGui::AlignTextToFramePadding();
+    m_imgui->text(wxString::Format("%.1f x %.1f ", (m_rect_max.x() - m_rect_min.x()) * koef, (m_rect_max.y() - m_rect_min.y()) * koef) + unit_str);
     ImGui::SameLine();
     const std::string fit_name = _u8L("Fit cut area to the object");
     if (render_reset_button("cut_area", fit_name)) {
@@ -2794,7 +2952,20 @@ void GLGizmoCut3D::render_cut_area_input()
         fit_cut_rect();
         rebuild_bounded_plan();
     }
-    render_cut_area_size_input(_L("Length"), 1);
+
+    const bool resizing = m_area_resize_mode;
+    if (resizing)
+        GLGizmoUtils::push_orca_button_style();
+    const bool pressed = m_imgui->button(_L("Resize") + "##cut_area_resize",
+                                         resizing ? _L("Stop resizing and show the move handle again") :
+                                                    _L("Show handles on the corners and edges of the cut area"));
+    if (resizing)
+        GLGizmoUtils::pop_orca_button_style();
+    if (pressed)
+        set_area_resize_mode(!resizing);
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    m_imgui->text_colored(ImGuiWrapper::COL_GREY_LIGHT, resizing ? _L("Drag a corner or an edge") : _L("Drag the blue handle to move the area"));
 }
 
 // ---- end of bounded cut ----
@@ -2809,6 +2980,9 @@ void GLGizmoCut3D::on_render()
 
     // check objects visibility
     toggle_model_objects_visibility();
+
+    // ORCA: the color set can change while the gizmo is open
+    apply_color_clip_plane_colors();
 
     update_clipper();
 
@@ -3497,7 +3671,7 @@ void GLGizmoCut3D::render_cut_plane_input_window(CutConnectors &connectors, floa
             bool keep = true;
 
             ImGui::AlignTextToFramePadding();
-            render_color_marker(marker_size, ImGuiWrapper::to_ImU32(suffix == "##upper" ? UPPER_PART_COLOR : LOWER_PART_COLOR));
+            render_color_marker(marker_size, ImGuiWrapper::to_ImU32(suffix == "##upper" ? upper_part_color() : lower_part_color()));
             m_imgui->text(label);
 
             ImGui::SameLine(h_shift);
@@ -3725,6 +3899,8 @@ void GLGizmoCut3D::on_render_input_window(float x, float y, float bottom_limit)
     GizmoImguiSetNextWIndowPos(x, y, ImGuiCond_Always, 0.0f, 0.0f);
     ImGuiWrapper::push_toolbar_style(m_parent.get_scale());
     GizmoImguiBegin(get_name(), ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar);
+
+    render_cut_area_dimming(); // bounded cut
 
     CutConnectors& connectors = m_c->selection_info()->model_object()->cut_connectors;
 
