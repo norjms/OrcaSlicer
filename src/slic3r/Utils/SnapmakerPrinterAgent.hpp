@@ -49,6 +49,9 @@ public:
     std::vector<PrinterToolheadNozzle> get_toolhead_nozzles() const override;
 
 private:
+    // Reads what is loaded in each toolhead from the printer's own status, with each spool's vendor and finish.
+    bool fetch_toolhead_filament_info();
+
     std::vector<SnapmakerU1Slot> m_last_slots;
 };
 

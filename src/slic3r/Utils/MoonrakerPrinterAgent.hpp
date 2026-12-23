@@ -92,8 +92,9 @@ public:
     static int safe_array_int(const nlohmann::json& arr, int idx);
 
 protected:
-    // Reads the filament slots from lane_data alone. False when no lane there holds filament.
-    bool fetch_lane_filament_info();
+    // Reads the filament slots from lane_data alone. False when no lane there holds filament, or, with
+    // `need_extruders`, when no lane names the extruder it feeds.
+    bool fetch_lane_filament_info(bool need_extruders = false);
 
     struct MoonrakerDeviceInfo
     {

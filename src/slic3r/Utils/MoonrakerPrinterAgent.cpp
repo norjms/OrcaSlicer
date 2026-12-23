@@ -864,12 +864,14 @@ bool MoonrakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
     return true;
 }
 
-bool MoonrakerPrinterAgent::fetch_lane_filament_info()
+bool MoonrakerPrinterAgent::fetch_lane_filament_info(bool need_extruders)
 {
     std::vector<AmsTrayData> lanes;
     int                      max_lane_index = 0;
     if (!fetch_moonraker_filament_data(lanes, max_lane_index) ||
-        std::none_of(lanes.begin(), lanes.end(), [](const AmsTrayData& lane) { return lane.has_filament; })) {
+        std::none_of(lanes.begin(), lanes.end(), [](const AmsTrayData& lane) { return lane.has_filament; }) ||
+        (need_extruders &&
+         std::none_of(lanes.begin(), lanes.end(), [](const AmsTrayData& lane) { return lane.extruder_index >= 0; }))) {
         store_lane_extruders({});
         return false;
     }
