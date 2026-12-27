@@ -40,9 +40,9 @@ std::vector<DevAmsTray> ext_spools_with_ids(MachineObject& obj, const std::vecto
 
 } // namespace
 
-// The external spools a Bambu Lab H3C reported on Dec 27, 2026, trimmed to the fields the parser reads, in the
-// order the printer sent them. Spool 248 is the bypass feed of the 2.85 mm TPU hotend in dock 8 (rack address 7),
-// loaded with Bambu TPU 75A; 255 to 250 have nothing loaded.
+// The external spools a Bambu Lab H3C with nine hotends reported on Dec 27, 2026, in the order it sent them.
+// Spool 248 is the bypass feed of the 2.85 mm TPU hotend in dock 8 (rack address 7), loaded with Bambu TPU 75A;
+// 255 to 250 have nothing loaded.
 TEST_CASE("Every external spool a rack printer reports is listed for mapping, hotend 1's first", "[DevFilaSystem][H3C]")
 {
     MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
@@ -61,20 +61,12 @@ TEST_CASE("Every external spool a rack printer reports is listed for mapping, ho
     }
     DevNozzleSystemParser::ParseV2_0(device, obj.GetNozzleSystem());
 
-    const json reported = json::parse(R"json([
-        {"id": "247", "tray_type": "TPU", "tray_info_idx": "OFgbpcy9", "tray_color": "951751FF", "tag_uid": "0000000000000000"},
-        {"id": "248", "tray_type": "TPU", "tray_info_idx": "OFdcTYDD", "tray_color": "7CCC6CFF", "tray_sub_brands": "TPU 75A (2.85mm)", "tag_uid": "0000000000000000"},
-        {"id": "249", "tray_type": "TPU", "tray_info_idx": "OFgbpcy9", "tray_color": "951751FF", "tag_uid": "0000000000000000"},
-        {"id": "250", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"},
-        {"id": "251", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"},
-        {"id": "252", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"},
-        {"id": "253", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"},
-        {"id": "254", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"},
-        {"id": "255", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"}
-    ])json");
-    obj.vt_slot.clear();
-    for (const auto& spool : reported)
-        obj.vt_slot.push_back(obj.parse_vt_tray(spool));
+    // Only the ids go through the parser (its filament id lookup needs the running app); the loaded spools
+    // keep the filament ids the printer reported for them.
+    obj.vt_slot = ext_spools_with_ids(obj, {"247", "248", "249", "250", "251", "252", "253", "254", "255"});
+    obj.get_vt_slot("247")->setting_id = "OFgbpcy9";
+    obj.get_vt_slot("248")->setting_id = "OFdcTYDD"; // Bambu TPU 75A (2.85mm)
+    obj.get_vt_slot("249")->setting_id = "OFgbpcy9";
 
     const std::vector<std::string> listed = DevFilaSystem::GetListedExtSpoolIds(obj.vt_slot);
     CHECK(listed == std::vector<std::string>{"255", "254", "253", "252", "251", "250", "249", "248", "247"});
