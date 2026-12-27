@@ -40,6 +40,8 @@ public:
         std::optional<int> extruder_id;// optional
         std::optional<std::string> nozzle_flow;// optional
         std::optional<float> nozzle_diameter;// optional
+
+        bool calib_mode_rules_only = false; // check only the rules that name a calib_mode
     };
 
     struct CheckResultItem
@@ -69,6 +71,13 @@ public:
     // Whether a filament mapped to ams_id comes from an external spool: main/deputy, or any other external spool
     // the printer reports (one per rack hotend, e.g. 247 to 255). Bambu Studio checks DevFilaSystem::IsVirtualTrayId.
     static bool IsExternalSpool(const MachineObject* obj, int ams_id);
+
+    // The reason automatic flow dynamics calibration can't run for a filament on a printer model, from the
+    // prohibitions with calib_mode "auto_pa" (Bambu Studio checks them on its calibration page). Empty if none.
+    static wxString GetAutoFlowCaliProhibition(const std::string& model_id,
+                                               const std::string& fila_type,
+                                               const std::string& fila_name,
+                                               const std::string& fila_vendor);
 
 public:
     static nlohmann::json filaments_blacklist;
