@@ -456,6 +456,30 @@ bool DevFilaSystem::IsAmsSettingUp() const
     return false;
 }
 
+std::vector<std::string> DevFilaSystem::GetListedExtSpoolIds(const std::vector<DevAmsTray>& ext_spools)
+{
+    std::vector<std::pair<int, std::string>> ids;
+    bool                                     has_other = false;
+    for (const auto& spool : ext_spools) {
+        int id = -1;
+        try {
+            id = std::stoi(spool.id);
+        } catch (...) {
+            continue;
+        }
+        if (id < 0) continue;
+        has_other |= !devPrinterUtil::IsVirtualSlot(id);
+        ids.emplace_back(id, spool.id);
+    }
+    if (!has_other) return {};
+
+    std::sort(ids.begin(), ids.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<std::string> listed;
+    for (const auto& [id, id_str] : ids)
+        if (listed.empty() || listed.back() != id_str) listed.push_back(id_str);
+    return listed;
+}
+
 bool DevFilaSystem::IsBBL_Filament(std::string tag_uid)
 {
     if (tag_uid.empty())

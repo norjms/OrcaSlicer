@@ -436,6 +436,11 @@ public:
 public:
     static bool IsBBL_Filament(std::string tag_uid);
 
+    // The external spools the Send dialog lists as their own choices: every one the printer reports, when it
+    // reports any besides the main and deputy spools (one per rack hotend, e.g. 247 to 255), ordered from the
+    // highest id down so that 255 feeds hotend 1. Empty when the printer reports only main and deputy.
+    static std::vector<std::string> GetListedExtSpoolIds(const std::vector<DevAmsTray>& ext_spools);
+
 private:
     MachineObject* m_owner;
 
