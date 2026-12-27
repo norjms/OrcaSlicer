@@ -446,9 +446,8 @@ wxString DevFilaBlacklist::GetAutoFlowCaliProhibition(const std::string& model_i
                                                       const std::string& fila_vendor)
 {
     // As in check_filaments_in_blacklist: with "skip AMS blacklist check" on, a prohibition is only a warning
-    if (wxTheApp && GUI::wxGetApp().app_config && GUI::wxGetApp().app_config->get("skip_ams_blacklist_check") == "true") {
-        return wxString();
-    }
+    const auto* app = dynamic_cast<GUI::GUI_App*>(wxTheApp); // null in a test that runs without Orca's app
+    if (app && app->app_config && app->app_config->get("skip_ams_blacklist_check") == "true") { return wxString(); }
 
     CheckFilamentInfo info;
     info.model_id              = model_id;
