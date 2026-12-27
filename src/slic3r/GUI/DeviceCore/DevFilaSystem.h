@@ -436,10 +436,12 @@ public:
 public:
     static bool IsBBL_Filament(std::string tag_uid);
 
-    // The external spools the Send dialog lists as their own choices: every one the printer reports, when it
-    // reports any besides the main and deputy spools (one per rack hotend, e.g. 247 to 255), ordered from the
-    // highest id down so that 255 feeds hotend 1. Empty when the printer reports only main and deputy.
-    static std::vector<std::string> GetListedExtSpoolIds(const std::vector<DevAmsTray>& ext_spools);
+    // For a printer that reports an external spool per hotend (spools besides main and deputy, e.g. 247 to 255 on a
+    // direct-connected rack): the ids of the spools that feed a hotend now, by the feed the printer reports for each
+    // hotend, highest id first (255 belongs to hotend 1). A spool no hotend is fed from is left out, as Bambu Studio
+    // does. A printer without a direct-connected rack that still reports extra spools gets all of them.
+    // std::nullopt when the printer reports only main and deputy spools.
+    std::optional<std::vector<std::string>> GetMappableExtSpoolIds() const;
 
 private:
     MachineObject* m_owner;

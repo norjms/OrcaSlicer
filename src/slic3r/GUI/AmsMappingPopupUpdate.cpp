@@ -191,7 +191,7 @@ void AmsMapingPopup::update(MachineObject* obj,
         }
     }
 
-    // The external spools are listed in their own container, so the single main/deputy slots stay hidden.
+    // The printer's per-hotend external spools are listed in their own container, so the single main/deputy slots stay hidden.
     if (m_ext_spools_listed) {
         m_left_extra_slot->Show(false);
         m_right_extra_slot->Show(false);
@@ -332,13 +332,13 @@ void AmsMapingPopup::update_mapping_items(MachineObject* obj, const std::vector<
     }
 
     // A printer that reports external spools besides main/deputy (one per rack hotend, e.g. 247..255) feeds
-    // each hotend from its own spool. List every one it reports in one "External Spools" container, whether
-    // or not an AMS is in use too, so a filament can be mapped to any hotend's own spool, not only to 255.
-    const std::vector<std::string> ext_spool_ids = DevFilaSystem::GetListedExtSpoolIds(obj->vt_slot);
-    m_ext_spools_listed = false;
-    if (!ext_spool_ids.empty()) {
+    // each hotend from its own spool. List the ones a hotend is fed from now in one "External Spools" container,
+    // whether or not an AMS is in use too, so a filament can be mapped to that hotend's own spool, not only to 255.
+    const auto ext_spool_ids = obj->GetFilaSystem()->GetMappableExtSpoolIds();
+    m_ext_spools_listed      = ext_spool_ids.has_value(); // the single main/deputy slots then stay hidden
+    if (ext_spool_ids && !ext_spool_ids->empty()) {
         std::vector<TrayData> tray_datas;
-        for (const auto& ext_id : ext_spool_ids) {
+        for (const auto& ext_id : *ext_spool_ids) {
             DevAmsTray* vt_tray = obj->get_vt_slot(ext_id);
             if (!vt_tray) { continue; }
             const auto& td_opt = sGetTrayData(vt_tray, vt_tray->id, DevAmsType::EXT_SPOOL);
@@ -356,7 +356,6 @@ void AmsMapingPopup::update_mapping_items(MachineObject* obj, const std::vector<
             m_amsmapping_container_sizer_list.push_back(sizer_mapping_list);
             m_amsmapping_container_list.push_back(ams_mapping_item_container);
             right_four_slot_containers.push_back(ams_mapping_item_container);
-            m_ext_spools_listed = true;
         }
     }
 

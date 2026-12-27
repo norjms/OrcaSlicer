@@ -456,11 +456,13 @@ bool DevFilaSystem::IsAmsSettingUp() const
     return false;
 }
 
-std::vector<std::string> DevFilaSystem::GetListedExtSpoolIds(const std::vector<DevAmsTray>& ext_spools)
+std::optional<std::vector<std::string>> DevFilaSystem::GetMappableExtSpoolIds() const
 {
-    std::vector<std::pair<int, std::string>> ids;
+    if (!m_owner) return std::nullopt;
+
+    std::vector<std::pair<int, std::string>> reported; // id, as the printer spells it
     bool                                     has_other = false;
-    for (const auto& spool : ext_spools) {
+    for (const auto& spool : m_owner->vt_slot) {
         int id = -1;
         try {
             id = std::stoi(spool.id);
@@ -469,15 +471,30 @@ std::vector<std::string> DevFilaSystem::GetListedExtSpoolIds(const std::vector<D
         }
         if (id < 0) continue;
         has_other |= !devPrinterUtil::IsVirtualSlot(id);
-        ids.emplace_back(id, spool.id);
+        reported.emplace_back(id, spool.id);
     }
-    if (!has_other) return {};
+    if (!has_other) return std::nullopt;
 
-    std::sort(ids.begin(), ids.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    std::vector<std::string> listed;
-    for (const auto& [id, id_str] : ids)
-        if (listed.empty() || listed.back() != id_str) listed.push_back(id_str);
-    return listed;
+    // On a direct-connected rack, keep the spools a hotend is fed from, by the feed the printer reports for it.
+    const DevNozzleSystem* nozzle_system = m_owner->GetNozzleSystem();
+    const auto             rack          = nozzle_system ? nozzle_system->GetNozzleRack() : nullptr;
+    if (rack && rack->IsDirectConnectedRack()) {
+        std::set<int> fed;
+        for (int addr = 0; addr < rack->GetTotalRackNozzleCount(); ++addr) {
+            const std::optional<DevNozzle> nozzle = nozzle_system->GetNozzleByAddrId(addr);
+            if (!nozzle) continue;
+            const std::optional<DevAmsSlotId> slot = nozzle_system->GetBindAmsSlot(*nozzle);
+            if (slot && m_owner->get_vt_slot(std::to_string(slot->first)) != nullptr) fed.insert(slot->first);
+        }
+        reported.erase(std::remove_if(reported.begin(), reported.end(), [&fed](const auto& r) { return fed.count(r.first) == 0; }),
+                       reported.end());
+    }
+
+    std::sort(reported.begin(), reported.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<std::string> ids;
+    for (const auto& [id, id_str] : reported)
+        if (ids.empty() || ids.back() != id_str) ids.push_back(id_str);
+    return ids;
 }
 
 bool DevFilaSystem::IsBBL_Filament(std::string tag_uid)

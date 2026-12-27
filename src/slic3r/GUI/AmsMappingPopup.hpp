@@ -299,7 +299,7 @@ public:
     std::vector<MappingItem*> m_mapping_item_list;
 
     bool        m_has_unmatch_filament {false};
-    bool        m_ext_spools_listed {false}; // every reported external spool is listed in its own container
+    bool        m_ext_spools_listed {false}; // the printer reports an external spool per hotend; those in use are listed in their own container
     int         m_current_filament_id;
     ShowType    m_show_type{ShowType::RIGHT};
     std::string m_tag_material;

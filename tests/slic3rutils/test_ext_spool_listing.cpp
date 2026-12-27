@@ -38,15 +38,14 @@ std::vector<DevAmsTray> ext_spools_with_ids(MachineObject& obj, const std::vecto
     return spools;
 }
 
-} // namespace
-
-// The external spools a Bambu Lab H3C with nine hotends reported on Dec 27, 2026, in the order it sent them.
-// Spool 248 is the bypass feed of the 2.85 mm TPU hotend in dock 8 (rack address 7), loaded with Bambu TPU 75A;
-// 255 to 250 have nothing loaded.
-TEST_CASE("Every external spool a rack printer reports is listed for mapping, hotend 1's first", "[DevFilaSystem][H3C]")
+// A Bambu Lab H3C as it reported itself on Dec 27, 2026, trimmed to the fields the parsers read: nine hotends,
+// the AMS 3H (id 32) with nine slots, and an external spool per hotend (247 to 255). `snow` is each hotend's
+// current feed: AMS 32 slots 0 and 2 to 6 for hotends 1 and 3 to 7, nothing for hotends 2 and 9, and spool 248
+// (the bypass of dock 8) for the 2.85 mm TPU hotend at rack address 7. The printer also reports TPU on spools
+// 247 and 249, which feed no hotend; Bambu Studio shows only 248 as Ext.
+void load_h3c_report(MachineObject& obj, int hotend_8_snow = 63488)
 {
-    MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
-
+    const std::vector<int> snow = {8192, 65279, 8194, 8195, 8196, 8197, 8198, hotend_8_snow, 63487};
     json device = json::parse(R"({
         "holder": { "info": 1, "info2": 16355, "pos": 2, "stat": 0 },
         "nozzle": { "exist": 33488896, "hc": 511, "info": [] }
@@ -56,50 +55,86 @@ TEST_CASE("Every external spool a rack printer reports is listed for mapping, ho
                                                 {"id", 16 + addr},
                                                 {"diameter", 0.4},
                                                 {"type", addr == 7 ? "HT01" : "HS01"},
-                                                {"stat", 0},
-                                                {"snow", 65279}});
+                                                {"stat", (addr == 1 || addr == 8) ? 0 : 160},
+                                                {"snow", snow[addr]}});
     }
-    DevNozzleSystemParser::ParseV2_0(device, obj.GetNozzleSystem());
+    device["nozzle"]["info"][0]["bind_ams"] = json::array();
 
-    // Only the ids go through the parser (its filament id lookup needs the running app); the loaded spools
-    // keep the filament ids the printer reported for them.
-    obj.vt_slot = ext_spools_with_ids(obj, {"247", "248", "249", "250", "251", "252", "253", "254", "255"});
+    json print = json::parse(R"({ "ams": { "ams_exist_bits": "0", "tray_exist_bits": "0", "ams": [ {"id": "32", "info": "240002006", "tray": []} ] } })");
+    for (int slot = 0; slot < 9; ++slot)
+        print["ams"]["ams"][0]["tray"].push_back(json{{"id", std::to_string(slot)}});
+
+    DevNozzleSystemParser::ParseV2_0(device, obj.GetNozzleSystem());
+    DevFilaSystemParser::ParseV1_0(print, &obj, obj.GetFilaSystem().get(), false);
+
+    // Only the ids go through the parser (its filament id lookup needs the running app); the loaded spools keep
+    // the filament ids the printer reported for them.
+    obj.vt_slot = ext_spools_with_ids(obj, {"255", "254", "253", "252", "251", "250", "249", "248", "247"});
     obj.get_vt_slot("247")->setting_id = "OFgbpcy9";
     obj.get_vt_slot("248")->setting_id = "OFdcTYDD"; // Bambu TPU 75A (2.85mm)
     obj.get_vt_slot("249")->setting_id = "OFgbpcy9";
+}
 
-    const std::vector<std::string> listed = DevFilaSystem::GetListedExtSpoolIds(obj.vt_slot);
-    CHECK(listed == std::vector<std::string>{"255", "254", "253", "252", "251", "250", "249", "248", "247"});
+} // namespace
+
+TEST_CASE("Only the external spool a rack hotend is fed from is offered for mapping", "[DevFilaSystem][H3C]")
+{
+    MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
+    load_h3c_report(obj);
+
+    const DevNozzleSystem& system = *obj.GetNozzleSystem();
+    REQUIRE(system.GetNozzleRack()->IsDirectConnectedRack());
+    REQUIRE(obj.GetFilaSystem()->GetAmsById("32") != nullptr);
+
+    const auto ids = obj.GetFilaSystem()->GetMappableExtSpoolIds();
+    REQUIRE(ids.has_value());
+    CHECK(*ids == std::vector<std::string>{"248"}); // not the TPU the printer also reports on 247 and 249
+
+    // the feeds behind that: dock 8 from its bypass, dock 9 (nothing loaded) from AMS slot 9, dock 1 from AMS slot 1
+    const auto hotend = [&system](int addr) { return system.GetNozzleByAddrId(addr); };
+    REQUIRE(hotend(7).has_value());
+    CHECK(system.GetBindAmsSlot(*hotend(7)) == DevAmsSlotId{248, 0});
+    REQUIRE(hotend(8).has_value());
+    CHECK(system.GetBindAmsSlot(*hotend(8)) == DevAmsSlotId{32, 8});
+    REQUIRE(hotend(0).has_value());
+    CHECK(system.GetBindAmsSlot(*hotend(0)) == DevAmsSlotId{32, 0});
 
     // the bypass spool can be mapped like any tray: the Send dialog sends it as ams_id 248, slot 0
     REQUIRE(obj.is_vt_slot_id("248"));
-    const DevAmsTray* bypass = obj.get_vt_slot("248");
-    REQUIRE(bypass != nullptr);
-    CHECK(bypass->setting_id == "OFdcTYDD");
-    CHECK(obj.get_tray("248", "0").id == "248");
-
-    // and it feeds the hotend in dock 8, so the dialog's hotend checks find that hotend
-    const DevNozzleSystem& system = *obj.GetNozzleSystem();
-    REQUIRE(system.GetNozzleRack()->IsDirectConnectedRack());
+    CHECK(obj.get_tray("248", "0").setting_id == "OFdcTYDD");
     CHECK(system.GetAddrIdByBindSlot({248, 0}) == 7);
-    CHECK(system.GetAddrIdByBindSlot({255, 0}) == 0);
+}
+
+TEST_CASE("A rack printer whose hotends are all fed from the AMS offers no external spool", "[DevFilaSystem][H3C]")
+{
+    MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
+    load_h3c_report(obj, 0x2007); // hotend 8 fed from AMS 32 slot 7 instead of its bypass
+
+    const auto ids = obj.GetFilaSystem()->GetMappableExtSpoolIds();
+    REQUIRE(ids.has_value()); // still a printer with an external spool per hotend: no single main spool either
+    CHECK(ids->empty());
 }
 
 TEST_CASE("A printer with only main and deputy external spools keeps its single external slots", "[DevFilaSystem]")
 {
     MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
 
-    CHECK(DevFilaSystem::GetListedExtSpoolIds({}).empty());
-    CHECK(DevFilaSystem::GetListedExtSpoolIds(ext_spools_with_ids(obj, {"255"})).empty());
-    CHECK(DevFilaSystem::GetListedExtSpoolIds(ext_spools_with_ids(obj, {"255", "254"})).empty());
-    CHECK(DevFilaSystem::GetListedExtSpoolIds(ext_spools_with_ids(obj, {"", "not a number", "254"})).empty());
+    obj.vt_slot.clear();
+    CHECK_FALSE(obj.GetFilaSystem()->GetMappableExtSpoolIds().has_value());
+    obj.vt_slot = ext_spools_with_ids(obj, {"255"});
+    CHECK_FALSE(obj.GetFilaSystem()->GetMappableExtSpoolIds().has_value());
+    obj.vt_slot = ext_spools_with_ids(obj, {"255", "254"});
+    CHECK_FALSE(obj.GetFilaSystem()->GetMappableExtSpoolIds().has_value());
+    obj.vt_slot = ext_spools_with_ids(obj, {"", "not a number", "254"});
+    CHECK_FALSE(obj.GetFilaSystem()->GetMappableExtSpoolIds().has_value());
 }
 
-TEST_CASE("Listed external spools are ordered by id, highest first, each once", "[DevFilaSystem]")
+TEST_CASE("Without a direct-connected rack, every reported external spool is offered, highest id first, each once", "[DevFilaSystem]")
 {
     MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
 
-    CHECK(DevFilaSystem::GetListedExtSpoolIds(ext_spools_with_ids(obj, {"248", "255", "248", "bad"})) ==
-          std::vector<std::string>{"255", "248"});
-    CHECK(DevFilaSystem::GetListedExtSpoolIds(ext_spools_with_ids(obj, {"253"})) == std::vector<std::string>{"253"});
+    obj.vt_slot = ext_spools_with_ids(obj, {"248", "255", "248", "bad"});
+    const auto ids = obj.GetFilaSystem()->GetMappableExtSpoolIds();
+    REQUIRE(ids.has_value());
+    CHECK(*ids == std::vector<std::string>{"255", "248"});
 }
