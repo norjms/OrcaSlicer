@@ -175,6 +175,9 @@ TEST_CASE("A filament mapped to a rack hotend's external spool passes the Send d
 
     // the slot-to-hotend check: spool 248 feeds rack position 7, which holds the 0.4 mm TPU 2.85 hotend
     CHECK(system.GetRackPositionByBindSlot({248, 0}) == 7);
+    // (the flow type only counts for printers whose config says so, which this test printer's doesn't)
+    REQUIRE(system.GetNozzleByAddrId(7).has_value());
+    CHECK(system.GetNozzleByAddrId(7)->GetNozzleFlowType() == NozzleFlowType::T_FLOW);
     CHECK(system.IsMatchingHotendAt(7, NozzleFlowType::T_FLOW, 0.4f));
-    CHECK_FALSE(system.IsMatchingHotendAt(7, NozzleFlowType::S_FLOW, 0.4f));
+    CHECK_FALSE(system.IsMatchingHotendAt(7, NozzleFlowType::T_FLOW, 0.6f));
 }
