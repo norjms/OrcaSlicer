@@ -19,7 +19,9 @@
 #include <wx/timer.h>
 
 #include "slic3r/GUI/DeviceManager.hpp"
+#include "slic3r/GUI/DeviceCore/DevFilaBlackList.h"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
+#include "slic3r/GUI/DeviceCore/DevMapping.h"
 #include "slic3r/GUI/DeviceCore/DevNozzleRack.h"
 #include "slic3r/GUI/DeviceCore/DevNozzleSystem.h"
 
@@ -137,4 +139,42 @@ TEST_CASE("Without a direct-connected rack, every reported external spool is off
     const auto ids = obj.GetFilaSystem()->GetMappableExtSpoolIds();
     REQUIRE(ids.has_value());
     CHECK(*ids == std::vector<std::string>{"255", "248"});
+}
+
+// What the Send dialog checks once a filament is mapped to the bypass spool of dock 8 (ams_id 248, slot 0).
+TEST_CASE("A filament mapped to a rack hotend's external spool passes the Send dialog's checks as external", "[DevFilaSystem][H3C]")
+{
+    MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
+    load_h3c_report(obj);
+    const DevNozzleSystem& system = *obj.GetNozzleSystem();
+
+    // the filament blacklist's "slot" rules ("TPU is not supported by AMS" is slot "ams") see it as external,
+    // as Bambu Studio's DevFilaSystem::IsVirtualTrayId does; the AMS slots stay AMS
+    CHECK(DevFilaBlacklist::IsExternalSpool(&obj, 248));
+    CHECK(DevFilaBlacklist::IsExternalSpool(&obj, 255));
+    CHECK_FALSE(DevFilaBlacklist::IsExternalSpool(&obj, 32));
+    CHECK_FALSE(DevFilaBlacklist::IsExternalSpool(&obj, 99));
+    CHECK(DevFilaBlacklist::IsExternalSpool(nullptr, 255)); // main spool, without a printer
+    CHECK_FALSE(DevFilaBlacklist::IsExternalSpool(nullptr, 248));
+
+    // the mapping counts as valid and keeps its tray, as Studio's _is_mapping_slot_on_machine
+    FilamentInfo bypass;
+    bypass.id      = 5;
+    bypass.tray_id = 248;
+    bypass.ams_id  = "248";
+    bypass.slot_id = "0";
+    std::vector<FilamentInfo> mapping{bypass};
+    CHECK(DevMappingUtil::is_valid_mapping_result(&obj, mapping));
+    CHECK(mapping[0].tray_id == 248);
+
+    FilamentInfo unknown = bypass;
+    unknown.tray_id = 99;
+    unknown.ams_id  = "99";
+    std::vector<FilamentInfo> bad_mapping{unknown};
+    CHECK_FALSE(DevMappingUtil::is_valid_mapping_result(&obj, bad_mapping));
+
+    // the slot-to-hotend check: spool 248 feeds rack position 7, which holds the 0.4 mm TPU 2.85 hotend
+    CHECK(system.GetRackPositionByBindSlot({248, 0}) == 7);
+    CHECK(system.IsMatchingHotendAt(7, NozzleFlowType::T_FLOW, 0.4f));
+    CHECK_FALSE(system.IsMatchingHotendAt(7, NozzleFlowType::S_FLOW, 0.4f));
 }

@@ -238,6 +238,7 @@ private:
     int       m_slots_num = 4;/*1, 4, or the slot count of a larger unit*/
     wxString  m_ams_type;
     wxBitmap  ams_mapping_item_container;
+    bool      m_drawn_frame = false;/*the title is wider than the frame image, so doRender draws a frame that fits*/
 
 public:
     MappingContainer(wxWindow* parent, const wxString& ams_type, int slots_num = 4);
