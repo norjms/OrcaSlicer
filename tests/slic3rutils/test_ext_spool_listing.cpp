@@ -61,7 +61,7 @@ TEST_CASE("Every external spool a rack printer reports is listed for mapping, ho
     }
     DevNozzleSystemParser::ParseV2_0(device, obj.GetNozzleSystem());
 
-    const json reported = json::parse(R"([
+    const json reported = json::parse(R"json([
         {"id": "247", "tray_type": "TPU", "tray_info_idx": "OFgbpcy9", "tray_color": "951751FF", "tag_uid": "0000000000000000"},
         {"id": "248", "tray_type": "TPU", "tray_info_idx": "OFdcTYDD", "tray_color": "7CCC6CFF", "tray_sub_brands": "TPU 75A (2.85mm)", "tag_uid": "0000000000000000"},
         {"id": "249", "tray_type": "TPU", "tray_info_idx": "OFgbpcy9", "tray_color": "951751FF", "tag_uid": "0000000000000000"},
@@ -71,7 +71,7 @@ TEST_CASE("Every external spool a rack printer reports is listed for mapping, ho
         {"id": "253", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"},
         {"id": "254", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"},
         {"id": "255", "tray_type": "", "tray_info_idx": "", "tray_color": "00000000", "tag_uid": "0000000000000000"}
-    ])");
+    ])json");
     obj.vt_slot.clear();
     for (const auto& spool : reported)
         obj.vt_slot.push_back(obj.parse_vt_tray(spool));
