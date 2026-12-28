@@ -72,12 +72,17 @@ public:
     // the printer reports (one per rack hotend, e.g. 247 to 255). Bambu Studio checks DevFilaSystem::IsVirtualTrayId.
     static bool IsExternalSpool(const MachineObject* obj, int ams_id);
 
-    // The reason automatic flow dynamics calibration can't run for a filament on a printer model, from the
-    // prohibitions with calib_mode "auto_pa" (Bambu Studio checks them on its calibration page). Empty if none.
-    static wxString GetAutoFlowCaliProhibition(const std::string& model_id,
-                                               const std::string& fila_type,
-                                               const std::string& fila_name,
-                                               const std::string& fila_vendor);
+    struct AutoFlowCaliFilament
+    {
+        std::string type;
+        std::string name;
+        std::string vendor;
+    };
+
+    // The reason automatic flow dynamics calibration can't run for a print on a printer model, from the
+    // prohibitions with calib_mode "auto_pa" (Bambu Studio checks them on its calibration page). Empty unless
+    // every filament of the print matches one: with PLA and TPU, the PLA can still be calibrated.
+    static wxString GetAutoFlowCaliProhibition(const std::string& model_id, const std::vector<AutoFlowCaliFilament>& filaments);
 
 public:
     static nlohmann::json filaments_blacklist;
